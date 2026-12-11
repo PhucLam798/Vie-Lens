@@ -17,6 +17,7 @@ from vilens import hooks
 from vilens import passes
 from vilens.io import LENS_COLUMNS
 from vilens.provenance import capture_run_git
+from vilens.lens import LensHead, teacher_forced_pair
 from vilens.passes import (
     Item,
     PathForm,
@@ -27,6 +28,9 @@ from vilens.passes import (
     run_pl,
     run_pl_resume_safe,
 )
+from vilens.r5_scoring import _paired_rows_identical, _path_rows, _rows_for_result
+from vilens.tokenize import TokenClassifier, encode_joint
+from vilens.tuned_lens import make_translator
 
 
 def _byte_tokenizer(add_bos: bool = False) -> PreTrainedTokenizerFast:
@@ -362,6 +366,70 @@ def test_run_pl_columnar_path_is_bitwise_equal_to_reference(
     np.testing.assert_array_equal(reference.attn, optimized.attn)
     np.testing.assert_array_equal(reference.mlp, optimized.mlp)
     assert reference.generations["token_ids"].tolist() == optimized.generations["token_ids"].tolist()
+
+
+def test_r5_path_scoring_matches_pl_separate_forward_and_keeps_main_rows(
+    tiny_bundle: dict[str, Any],
+) -> None:
+    """R5 path rows share P-L's VI-only forward; regular readouts remain unchanged."""
+    loaded = tiny_bundle["loaded"]
+    tokenizer = _byte_tokenizer()
+    loaded.tokenizer = tokenizer
+    item = _synthetic_items(tokenizer)[0]
+    assert item.path_forms
+    lens = LensHead.from_loaded(loaded, mode="fp32")
+    classifier = TokenClassifier(tokenizer)
+    encodings = [
+        encode_joint(tokenizer, item.prompt, item.target),
+        encode_joint(tokenizer, item.prompt, item.distractor_target),
+    ]
+    zero_translators = torch.nn.ModuleList(
+        [make_translator(loaded.d_model) for _ in range(loaded.n_layers - 1)]
+    )
+    pad_id = passes._pad_id(loaded)
+
+    main_before = teacher_forced_pair(
+        loaded, lens, zero_translators, encodings, pad_id=pad_id
+    )
+    main_rows_before = [
+        _rows_for_result(loaded, item, ref_id, role, pair, classifier)
+        for ref_id, role, pair in (
+            (item.concept_id, "correct", main_before[0]),
+            (item.distractor_id, "distractor", main_before[1]),
+        )
+    ]
+
+    pl_rows = passes._score_path_forms(
+        loaded, lens, [item], [encodings[0]], classifier, pad_id=pad_id
+    )
+    r5_rows = _path_rows(
+        loaded, lens, zero_translators, [item], [encodings[0]], classifier,
+        pad_id=pad_id,
+    )
+    raw_rows = pd.DataFrame(
+        [row for row in r5_rows if row["lens"] == "raw"]
+    ).drop(columns="lens")
+    expected = pd.DataFrame(pl_rows)
+    sort_keys = [column for column in LENS_COLUMNS if column != "value"]
+    pd.testing.assert_frame_equal(
+        raw_rows.sort_values(sort_keys, kind="stable").reset_index(drop=True),
+        expected.sort_values(sort_keys, kind="stable").reset_index(drop=True),
+        check_exact=True,
+        check_dtype=False,
+    )
+    assert _paired_rows_identical(r5_rows)
+
+    main_after = teacher_forced_pair(
+        loaded, lens, zero_translators, encodings, pad_id=pad_id
+    )
+    main_rows_after = [
+        _rows_for_result(loaded, item, ref_id, role, pair, classifier)
+        for ref_id, role, pair in (
+            (item.concept_id, "correct", main_after[0]),
+            (item.distractor_id, "distractor", main_after[1]),
+        )
+    ]
+    assert main_rows_before == main_rows_after
 
 
 def test_pl_resume_units_have_independent_prompt_group_batches_and_bitwise_outputs(

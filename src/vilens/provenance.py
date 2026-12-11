@@ -28,6 +28,11 @@ SIDECAR_FIELDS = frozenset(
         "code_sha256",
         "model_id",
         "model_revision",
+        "model_label",
+        "family",
+        "cache_dir",
+        "registration_tag",
+        "registration_tag_commit",
         "dtype",
         "batch_size",
         "torch_version",
@@ -241,6 +246,9 @@ def build(
     expected_row_count: int,
     run_git: RunGit,
     model_loads: Sequence[Mapping[str, Any]] | None = None,
+    model_label: str | None = None,
+    family: str | None = None,
+    cache_dir: str | None = None,
 ) -> dict[str, Any]:
     """Create a provenance sidecar payload before result writing begins."""
     import torch
@@ -257,7 +265,7 @@ def build(
             "dtype_override": None,
         }
     ]
-    return {
+    payload = {
         "unit_key": dict(unit_key),
         "git_commit": run_git.git_commit,
         "git_dirty": run_git.git_dirty,
@@ -281,6 +289,19 @@ def build(
         "expected_row_count": expected_row_count,
         "utc_start": _utc_now(),
     }
+    if model_label in cfg.get("scale", {}).get("models", {}):
+        from .locks import scale_registration_tag_commit
+
+        payload.update(
+            {
+                "model_label": model_label,
+                "family": family or cfg["scale"]["models"][model_label]["family"],
+                "cache_dir": cache_dir or cfg["scale"]["models"][model_label]["cache_dir"],
+                "registration_tag": cfg["scale"]["registration_tag"],
+                "registration_tag_commit": scale_registration_tag_commit(cfg, root),
+            }
+        )
+    return payload
 
 
 def differences(

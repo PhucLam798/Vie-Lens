@@ -65,3 +65,4 @@ This log records the OPS entries and analysis decisions that resolve or amend re
 | D12 | 2026-09-29 | The stated directions-prompt overlap handling is fixed and reported. | P-D/E5/E7 | docs/experiments.md:191–206; AGENTS.md:265–274 | Before post-tag P-D capture | Yes; fit/gate inputs |
 | OPS-48 | 2026-10-20 | Final release v1.0 staged from pinned public inputs; restricted inputs omitted. | Dataset release | docs/decisions.md:282 | After all results; release only | No |
 | OPS-49 | 2026-10-21 | HF dataset replaced as a single-commit v1.0 release; code revision repointed to the new head. | Dataset release/config | docs/decisions.md; configs/experiments.yaml | After all results; release only | No |
+| OPS-79 | 2026-12-08 | Public code release v1.1 and private full archive preparation; release/archive only. | Release/archive | docs/decisions.md:OPS-79 | After study outputs | No |

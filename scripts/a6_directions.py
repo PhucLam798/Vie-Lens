@@ -19,22 +19,32 @@ import pyarrow.parquet as pq
 
 from vilens.analysis.la import classification_accuracy, fit_layer_directions, random_cosine_baseline
 from vilens.cli import setup_logging
-from vilens.config import load_config
+from vilens.config import load_config, scale_paths
 from vilens.derived import stream
+from vilens.scale_analysis import input_unit_path, tier_labels
 
 LANGUAGES = ("vi", "en", "zh", "fr", "id")
 FORMATS = ("repetition", "translation")
 POOLINGS = ("last", "mean")
 
 
-def _matched_path(root: Path, family: str, fmt: str) -> Path:
+def _matched_path(root: Path, cfg: Mapping[str, Any], label: str, fmt: str) -> Path:
     """Return the exact committed-style P-D matched filename."""
-    return root / f"family={family}__format={fmt}__pass=pd__source=matched.parquet"
+    return input_unit_path(
+        root, cfg, label, f"family={{family}}__format={fmt}__pass=pd__source=matched.parquet"
+    )
 
 
-def _flores_path(root: Path, family: str, suffix: str) -> Path:
+def _flores_path(root: Path, cfg: Mapping[str, Any], label: str, suffix: str) -> Path:
     """Return the exact P-D FLORES filename for the requested suffix."""
-    return root / f"family={family}__pass=pd__source=flores{suffix}"
+    return input_unit_path(root, cfg, label, f"family={{family}}__pass=pd__source=flores{suffix}")
+
+
+def _pd_root(cfg: Mapping[str, Any], repo: Path, family: str) -> Path:
+    """Resolve a scale model's registered P-D root or retain the original root."""
+    if family in cfg.get("scale", {}).get("models", {}):
+        return repo / scale_paths(dict(cfg), family)["results"] / "pd"
+    return repo / str(cfg["pd"]["results_dir"])
 
 
 def _read_index(path: Path, *, expected_rows: int, columns: list[str]) -> pd.DataFrame:
@@ -57,7 +67,9 @@ def _ordered_rows(frame: pd.DataFrame, mask: np.ndarray) -> np.ndarray:
 def _evaluate_layer(
     *,
     family: str,
+    family_key: str | None = None,
     fmt: str,
+    other_fmt: str,
     layer: int,
     matched: pd.DataFrame,
     matched_resid: np.ndarray,
@@ -105,7 +117,7 @@ def _evaluate_layer(
     vi_validate = validate & matched["lang"].astype(str).eq("vi").to_numpy()
     vi_rows = _ordered_rows(matched, vi_validate)
     vi_acts = np.asarray(matched_resid[vi_rows, layer, :], dtype=np.float32) - center
-    random_key = random_key_template.format(family=family, format=fmt, layer=layer)
+    random_key = random_key_template.format(family=family_key or family, format=fmt, layer=layer)
     c_random = random_cosine_baseline(
         vi_acts,
         rng=stream(seed, random_key),
@@ -174,22 +186,25 @@ def _evaluate_layer(
 
 def collect_a6(cfg: Mapping[str, Any], *, repo: Path = REPO) -> pd.DataFrame:
     """Evaluate all P-D families and formats without opening any test-result path."""
-    result_root = repo / str(cfg["pd"]["results_dir"])
-    if result_root.resolve() != (repo / "results/pd").resolve():
-        raise ValueError("A6 input root must be the frozen P-D directory")
     seed = int(cfg["seed"])
     gate_min_correct = int(cfg["analysis"]["gate_min_correct"])
     random_key_template = str(cfg["analysis"]["la_random_key_template"])
     rows: list[dict[str, Any]] = []
     for family in cfg["pd"]["families"]:
+        family = str(family)
+        is_scale = family in cfg.get("scale", {}).get("models", {})
+        result_root = _pd_root(cfg, repo, family)
+        if not is_scale and result_root.resolve() != (repo / "results/pd").resolve():
+            raise ValueError("A6 input root must be the frozen P-D directory")
+        family_key = str(cfg["scale"]["models"][family]["family"]) if is_scale else family
         flores_index = _read_index(
-            _flores_path(result_root, family, ".parquet"),
+            _flores_path(result_root, cfg, family, ".parquet"),
             expected_rows=int(cfg["pd"]["expected_flores_records"]),
             columns=["row", "sentence_id", "lang", "split"],
         )
         flores_arrays = {
             pooling: np.load(
-                _flores_path(result_root, family, f".{pooling}.npy"),
+                _flores_path(result_root, cfg, family, f".{pooling}.npy"),
                 mmap_mode="r",
                 allow_pickle=False,
             )
@@ -201,12 +216,12 @@ def collect_a6(cfg: Mapping[str, Any], *, repo: Path = REPO) -> pd.DataFrame:
         matched_by_format: dict[str, tuple[pd.DataFrame, np.ndarray]] = {}
         for fmt in FORMATS:
             index = _read_index(
-                _matched_path(result_root, family, fmt),
+                _matched_path(result_root, cfg, family, fmt),
                 expected_rows=int(cfg["pd"]["expected_matched_records"]) // 2,
                 columns=["row", "concept_id", "lang", "format", "split"],
             )
-            resid_path = _matched_path(result_root, family, fmt).with_name(
-                _matched_path(result_root, family, fmt).name.replace(".parquet", ".resid.npy")
+            resid_path = _matched_path(result_root, cfg, family, fmt).with_name(
+                _matched_path(result_root, cfg, family, fmt).name.replace(".parquet", ".resid.npy")
             )
             resid = np.load(resid_path, mmap_mode="r", allow_pickle=False)
             if resid.ndim != 3 or resid.shape[0] != len(index) or resid.dtype != np.float32:
@@ -228,7 +243,9 @@ def collect_a6(cfg: Mapping[str, Any], *, repo: Path = REPO) -> pd.DataFrame:
                 rows.append(
                     _evaluate_layer(
                         family=family,
+                        family_key=family_key,
                         fmt=fmt,
+                        other_fmt=other_fmt,
                         layer=layer,
                         matched=matched,
                         matched_resid=resid,
@@ -344,14 +361,37 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", default="configs/experiments.yaml")
     parser.add_argument("--results", default="results/pd", help=argparse.SUPPRESS)
+    parser.add_argument("--tier", choices=("large", "small"), help="registered scale tier")
+    parser.add_argument("--preflight-only", action="store_true")
     args = parser.parse_args()
     logger = setup_logging("a6_directions", REPO / "logs")
     if args.results != "results/pd":
         parser.error("A6 is restricted to the frozen results/pd inputs")
     cfg = load_config(args.config)
+    if args.tier is not None:
+        cfg["pd"]["families"] = tier_labels(cfg, args.tier)
+    if args.preflight_only:
+        required: list[Path] = []
+        for family_value in cfg["pd"]["families"]:
+            family = str(family_value)
+            root = _pd_root(cfg, REPO, family)
+            for fmt in FORMATS:
+                parquet = _matched_path(root, cfg, family, fmt)
+                required.extend((parquet, parquet.with_suffix(".resid.npy")))
+            for suffix in (".parquet", ".last.npy", ".mean.npy"):
+                required.append(_flores_path(root, cfg, family, suffix))
+        missing = [str(path) for path in required if not path.is_file()]
+        print("A6 metadata preflight (no arrays loaded): " + ("FAIL " + "; ".join(missing[:12]) if missing else "PASS"))
+        return 2 if missing else 0
     frame = collect_a6(cfg)
-    write_report(frame, report_md=REPO / "reports/E5_gate.md", report_csv=REPO / "reports/E5_gate.csv")
-    logger.info("A6 rows=%s; report=reports/E5_gate.md; csv=reports/E5_gate.csv", len(frame))
+    report_root = REPO / "reports" if args.tier is None else REPO / "reports/scale" / f"_tier_{args.tier}"
+    write_report(frame, report_md=report_root / "E5_gate.md", report_csv=report_root / "E5_gate.csv")
+    if args.tier is not None:
+        for family in cfg["pd"]["families"]:
+            selected = frame.loc[frame["family"].astype(str).eq(str(family))]
+            model_root = REPO / "reports/scale" / str(family)
+            write_report(selected, report_md=model_root / "E5_gate.md", report_csv=model_root / "E5_gate.csv")
+    logger.info("A6 rows=%s; report=%s/E5_gate.md; csv=%s/E5_gate.csv", len(frame), report_root, report_root)
     return 0
 
 

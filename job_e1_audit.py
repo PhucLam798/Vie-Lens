@@ -47,6 +47,7 @@ from vilens.provenance import (
     capture_run_git,
     e1_model_loads,
 )
+from vilens.forward_scope import configure_forward_scope
 from vilens.tokenize import JointEncoding, encode_joint_batch
 
 E1_CHECK_COLUMNS = ["family", "check_id", "metric", "layer", "value"]
@@ -142,7 +143,8 @@ def _encode_prompts(tokenizer: Any, text: Sequence[str]) -> list[tuple[int, ...]
 
 def _expected_early_blocks(cfg: Mapping[str, Any], family: str) -> list[int]:
     """Expand the configured inclusive first/last early-block range."""
-    bounds = cfg["e1"]["expected_early_blocks"][family]
+    active = cfg.get("_active_model_label")
+    bounds = cfg["scale"]["models"][active]["early_blocks"] if active in cfg.get("scale", {}).get("models", {}) else cfg["e1"]["expected_early_blocks"][family]
     if len(bounds) != 2:
         raise ValueError(f"expected_early_blocks[{family}] must contain [first, last]")
     first, last = (int(value) for value in bounds)
@@ -152,7 +154,8 @@ def _expected_early_blocks(cfg: Mapping[str, Any], family: str) -> list[int]:
 def _expected_check_rows(cfg: Mapping[str, Any], family: str) -> int:
     """Compute row count by asking the same builder used for the result table."""
     reference = cfg["reference_facts"]["x0c"]
-    dims = list(reference["model_dims"][family])
+    active = cfg.get("_active_model_label")
+    dims = [cfg["scale"]["models"][active][key] for key in ("n_layers", "d_model", "vocab_head")] if active in cfg.get("scale", {}).get("models", {}) else list(reference["model_dims"][family])
     precision_values = np.zeros((int(dims[0]) + 1, 1), dtype=np.float32)
     precision_rows, _ = _compare_precision(family, precision_values, precision_values)
     competence = {
@@ -195,19 +198,19 @@ def _current_unit_provenance(
     cfg: Mapping[str, Any], family: str, unit: str, expected_rows: int, run_git: RunGit
 ) -> dict[str, Any]:
     """Build pre-forward provenance for one E1 result unit."""
-    selected = study_models(dict(cfg))[family]
+    selected = models.model_entry(dict(cfg), family)
     return build_provenance(
         cfg,
         repo_root=REPO,
         unit_key={"family": family, "pass": "e1", "unit": unit},
         entrypoint=Path(__file__),
-        model_id=selected["hf_id"],
-        model_revision=selected["revision"],
+        model_id=selected.hf_id,
+        model_revision=selected.revision,
         dtype="torch.bfloat16",
         batch_size=int(cfg["inference"]["batch_size"][family]),
         expected_row_count=expected_rows,
         run_git=run_git,
-        model_loads=e1_model_loads(selected["hf_id"], selected["revision"], unit),
+        model_loads=e1_model_loads(selected.hf_id, selected.revision, unit),
     )
 
 
@@ -603,7 +606,8 @@ def _build_check_rows(
 ) -> list[dict[str, Any]]:
     """Assemble the numeric long E1 check table with stable row keys."""
     reference = cfg["reference_facts"]["x0c"]
-    expected_dims = reference["model_dims"][family]
+    active = cfg.get("_active_model_label")
+    expected_dims = [cfg["scale"]["models"][active][key] for key in ("n_layers", "d_model", "vocab_head")] if active in cfg.get("scale", {}).get("models", {}) else reference["model_dims"][family]
     expected_tokens = reference["tokenizer_x_colon_ids"][family]
     expected_early = _expected_early_blocks(cfg, family)
     e1_1_pass = (
@@ -734,7 +738,11 @@ def _run(
     prompt_path = REPO / cfg["paths"]["prompts_dir"] / "directions_matched.jsonl"
     concepts_path = REPO / cfg["paths"]["concepts_jsonl"]
     prompt_records = load_prompt_file(prompt_path)
-    kept, excluded = locks.pretag_filter(cfg, prompt_records)
+    # E1 remains a directions-only audit after the later test-item unlock. Keep the
+    # D12 overlap exclusion that was in force when the original E1 outputs were made.
+    directions_lock_cfg = dict(cfg)
+    directions_lock_cfg["prereg"] = dict(cfg["prereg"], analysis_tag=None, test_items_unlocked=False)
+    kept, excluded = locks.pretag_filter(directions_lock_cfg, prompt_records)
     if len(kept) != 1315 or len(excluded) != 5:
         raise AssertionError(f"D12 counts differ: kept={len(kept)}, excluded={len(excluded)}")
     model_records = prompts.records_for_model(cfg, kept)
@@ -840,7 +848,9 @@ def _run(
     for family in cfg["e1"]["families"]:
         family = str(family)
         family_dir = results_dir / family
-        n_layers = int(cfg["reference_facts"]["x0c"]["model_dims"][family][0])
+        active_label = cfg.get("_active_model_label")
+        scale_entry = cfg.get("scale", {}).get("models", {}).get(active_label)
+        n_layers = int(scale_entry["n_layers"] if scale_entry else cfg["reference_facts"]["x0c"]["model_dims"][family][0])
         expected_check_rows = _expected_check_rows(cfg, family)
         check_key = {"family": family, "pass": "e1", "unit": "checks"}
         competence_key = {"family": family, "pass": "e1", "unit": "competence"}
@@ -872,8 +882,8 @@ def _run(
             continue
 
         family_summary: dict[str, Any] = {
-            "model_id": study_models(cfg)[family]["hf_id"],
-            "model_revision": study_models(cfg)[family]["revision"],
+            "model_id": models.model_entry(cfg, family).hf_id,
+            "model_revision": models.model_entry(cfg, family).revision,
             "batch_size": int(cfg["inference"]["batch_size"][family]),
             "timings_seconds": {},
             "peak_memory_bytes": {},
@@ -894,7 +904,7 @@ def _run(
                 family_summary["peak_memory_bytes"],
                 lambda: models.load(cfg, family, device="cuda"),
             )
-            dims = models.text_dims(loaded.model.config)
+            dims = (loaded.n_layers, loaded.d_model, loaded.vocab_size)
             x_colon_ids = loaded.tokenizer("x:")["input_ids"]
             softcap_none = loaded.softcap is None
             early_blocks = [
@@ -902,7 +912,7 @@ def _run(
                 for block in range(1, loaded.n_layers + 1)
                 if block / loaded.n_layers <= float(cfg["e1"]["early_depth_max"])
             ]
-            expected_dims = list(cfg["reference_facts"]["x0c"]["model_dims"][family])
+            expected_dims = [scale_entry[key] for key in ("n_layers", "d_model", "vocab_head")] if scale_entry else list(cfg["reference_facts"]["x0c"]["model_dims"][family])
             expected_x_colon = list(cfg["reference_facts"]["x0c"]["tokenizer_x_colon_ids"][family])
             expected_early = _expected_early_blocks(cfg, family)
             e1_1_pass = (
@@ -924,7 +934,7 @@ def _run(
 
             vision_calls = -1
             vision_handle = None
-            if family == "gemma":
+            if family == "gemma" and not (scale_entry and scale_entry["model_class"] == "Gemma3ForCausalLM"):
                 vision_tower = loaded.model.model.vision_tower
                 calls = {"count": 0}
 
@@ -957,14 +967,21 @@ def _run(
                 and lens_metrics["model_top1_agreement"]
                 >= float(cfg["e1"]["lens_gate_top1_agreement"])
             )
-            module_paths_expected = cfg["inference"]["module_paths"][family]
+            module_paths_expected = models.model_entry(cfg, family).module_paths
             paths_valid = loaded.module_paths == module_paths_expected and len(loaded.layers) == dims[0]
-            e1_3_pass = paths_valid and (family != "gemma" or (len(loaded.layers) == 34 and vision_calls == 0))
+            if scale_entry and family == "gemma":
+                vision_ok = (
+                    vision_calls == -1 if scale_entry["model_class"] == "Gemma3ForCausalLM"
+                    else len(loaded.layers) == 48 and vision_calls == 0
+                )
+            else:
+                vision_ok = family != "gemma" or (len(loaded.layers) == 34 and vision_calls == 0)
+            e1_3_pass = paths_valid and vision_ok
             family_summary["E1-2"] = {**lens_metrics, "records": prompt_count, "pass": e1_2_pass}
             family_summary["E1-3"] = {
                 "module_paths": loaded.module_paths,
                 "text_layer_count": len(loaded.layers),
-                "vision_tower_calls": vision_calls,
+                "vision_tower_calls": "N/A (text-only)" if scale_entry and scale_entry["model_class"] == "Gemma3ForCausalLM" else vision_calls,
                 "pass": e1_3_pass,
             }
             bf16_encodings, bf16_precision = _measure_stage(
@@ -1144,14 +1161,53 @@ def _run(
     return exit_code
 
 
+def _isolate_e1_job_outputs(cfg: dict[str, Any], job_id: str | None) -> None:
+    """Place Slurm E1 units under a job-specific directory for profile races."""
+    if job_id is None:
+        return
+    if not job_id.isdecimal():
+        raise ValueError(f"invalid Slurm job ID for E1 output isolation: {job_id!r}")
+    cfg["e1"]["results_dir"] = str(
+        Path(cfg["e1"]["results_dir"]) / "runs" / job_id
+    )
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     """Parse the shared CLI flags and run E1 or preflight-only mode."""
     parser = base_parser("E1 model-side audit gate on directions prompts")
+    parser.add_argument(
+        "--model",
+        help="one model label or a comma-separated list of registered scale model labels",
+    )
+    parser.add_argument("--equiv-fwd", action="store_true", help="isolate original forward replication outputs")
     args = parser.parse_args(argv)
     cfg = load_config(REPO / args.config)
-    run_git = capture_run_git(REPO, cfg)
     logger = setup_logging("e1_audit", REPO / "logs")
-    return _run(cfg, logger, preflight_only=bool(args.preflight_only), run_git=run_git)
+    labels = [None] if args.model is None else [part.strip() for part in args.model.split(",")]
+    if any(not label for label in labels):
+        parser.error("--model list must not contain an empty label")
+    if len(set(labels)) != len(labels):
+        parser.error("--model list must not contain duplicate labels")
+    if args.equiv_fwd and len(labels) != 1:
+        parser.error("--equiv-fwd accepts exactly one original model label")
+
+    exit_codes: list[int] = []
+    for label in labels:
+        scoped_cfg, _ = configure_forward_scope(
+            cfg, label, equiv_fwd=args.equiv_fwd, repo=REPO
+        )
+        _isolate_e1_job_outputs(scoped_cfg, os.environ.get("SLURM_JOB_ID"))
+        run_git = capture_run_git(REPO, scoped_cfg)
+        logger.info("E1 model start: %s", label if label is not None else "configured families")
+        exit_codes.append(
+            _run(
+                scoped_cfg,
+                logger,
+                preflight_only=bool(args.preflight_only),
+                run_git=run_git,
+            )
+        )
+    return max(exit_codes, default=0)
 
 
 if __name__ == "__main__":

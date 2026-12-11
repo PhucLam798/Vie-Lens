@@ -11,6 +11,18 @@ class PrefixViolationError(ValueError):
     """Raised when prompt ids are not a prefix of the jointly encoded sequence."""
 
 
+def assert_token_ids_in_head(token_ids: Any, vocab_head: int, context: str) -> None:
+    """Raise when a token id cannot be indexed by the model's output vocabulary."""
+    if type(vocab_head) is not int or vocab_head <= 0:
+        raise ValueError("vocab_head must be a positive integer")
+    values = [int(token_id) for token_id in token_ids]
+    invalid = [token_id for token_id in values if token_id < 0 or token_id >= vocab_head]
+    if invalid:
+        raise ValueError(
+            f"Token id outside output head in {context}: {invalid[0]} is not in [0, {vocab_head})"
+        )
+
+
 @dataclass(frozen=True)
 class JointEncoding:
     """Token ids for a prompt and target encoded together."""
@@ -80,11 +92,21 @@ def _ids(encoded: Any) -> tuple[int, ...]:
     return tuple(int(token_id) for token_id in encoded)
 
 
-def encode_joint(tokenizer: Any, prompt: str, target: str, *, strict: bool = True) -> JointEncoding:
+def encode_joint(
+    tokenizer: Any,
+    prompt: str,
+    target: str,
+    *,
+    strict: bool = True,
+    vocab_head: int | None = None,
+    context: str = "joint tokenization",
+) -> JointEncoding:
     """Encode prompt and target jointly, optionally raising on a prefix violation."""
     _validate_pair(prompt, target)
     prompt_ids = _ids(tokenizer(prompt, add_special_tokens=True)["input_ids"])
     joint_ids = _ids(tokenizer(prompt + target, add_special_tokens=True)["input_ids"])
+    if vocab_head is not None:
+        assert_token_ids_in_head(joint_ids, vocab_head, context)
     prefix_ok = len(joint_ids) > len(prompt_ids) and joint_ids[:len(prompt_ids)] == prompt_ids
     result = JointEncoding(prompt_ids, joint_ids, prefix_ok)
     if strict and not prefix_ok:
@@ -99,6 +121,8 @@ def encode_joint_batch(
     *,
     strict: bool = True,
     prompt_cache: MutableMapping[str, tuple[int, ...]] | None = None,
+    vocab_head: int | None = None,
+    context: str = "joint tokenization batch",
 ) -> list[JointEncoding]:
     """Batch-encode prompt-target pairs with cached prompt-only encodings."""
     if len(prompts) != len(targets):
@@ -121,6 +145,8 @@ def encode_joint_batch(
     for prompt, ids in zip(prompts, joint_rows, strict=True):
         prompt_ids = tuple(cache[prompt])
         joint_ids = _ids(ids)
+        if vocab_head is not None:
+            assert_token_ids_in_head(joint_ids, vocab_head, context)
         prefix_ok = len(joint_ids) > len(prompt_ids) and joint_ids[:len(prompt_ids)] == prompt_ids
         result = JointEncoding(prompt_ids, joint_ids, prefix_ok)
         if strict and not prefix_ok:

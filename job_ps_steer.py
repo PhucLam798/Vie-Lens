@@ -34,6 +34,7 @@ from vilens.derived import stream
 from vilens.manifest import sha256_file
 from vilens.preflight import format_checks, preflight_ok, run_preflight
 from vilens.provenance import RunGit, build as build_provenance, capture_run_git
+from vilens.forward_scope import configure_forward_scope
 
 
 FAMILIES = ("gemma", "qwen", "llama")
@@ -79,8 +80,15 @@ def _primary_selection(cfg: Mapping[str, Any]) -> tuple[dict[str, list[str]], di
     order_rows = _read_jsonl(order_path)
     selected: dict[str, list[str]] = {}
     quotas: dict[str, dict[str, int]] = {}
+    active = cfg.get("_active_model_label")
+    analysis_root = (
+        REPO / "results/scale" / str(active) / "analysis/primary"
+        if active in cfg.get("scale", {}).get("models", {})
+        else REPO / "results/analysis/primary"
+    )
     for family in FAMILIES:
-        competence_path = REPO / "results/analysis/primary" / f"family={family}" / "competence.parquet"
+        competence_key = str(active) if active in cfg.get("scale", {}).get("models", {}) else family
+        competence_path = analysis_root / f"family={competence_key}" / "competence.parquet"
         rows = _load_competence_rows(competence_path)
         ids, family_quotas = steer.selected_competent_ids(
             order_rows, rows, family, int(cfg["manifests"]["e8_max_items"])
@@ -161,6 +169,7 @@ def _pd_input_paths(cfg: Mapping[str, Any], family: str, format_name: str) -> li
 def _input_table(
     cfg: Mapping[str, Any], source: str, records: Mapping[str, Mapping[str, Sequence[Mapping[str, Any]]]],
     selected_counts: Mapping[str, Mapping[str, int]],
+    *, allow_missing_scale_pd: bool = False,
 ) -> tuple[str, list[str]]:
     """Return custom E8 file checks and readable input requirements."""
     rows: list[tuple[str, str, str]] = []
@@ -182,8 +191,10 @@ def _input_table(
         for format_name in FORMATS:
             paths = _pd_input_paths(cfg, family, format_name)
             missing = [str(path.relative_to(REPO)) for path in paths if not path.is_file()]
-            status = "FAIL" if missing else "PASS"
-            rows.append(("P-D fit inputs", f"{family}/{format_name}: " + (", ".join(missing) if missing else "all present"), status))
+            waiting_for_scale_pd = allow_missing_scale_pd and cfg.get("_active_model_label") in cfg.get("scale", {}).get("models", {})
+            status = "SKIPPED" if missing and waiting_for_scale_pd else "FAIL" if missing else "PASS"
+            detail = "not yet generated; P-D precedes E8" if missing and waiting_for_scale_pd else ", ".join(missing) if missing else "all present"
+            rows.append(("P-D fit inputs", f"{family}/{format_name}: {detail}", status))
             if not missing:
                 parquet_path, array_path = paths[0], paths[2]
                 try:
@@ -213,7 +224,14 @@ def _input_table(
                 count = len(records[family][format_name])
                 rows.append(("selected prompts", f"{family}/{format_name}: {count}", "PASS" if count == int(cfg["steering"]["max_items"]) else "FAIL"))
         if source == "primary":
-            competence_path = REPO / "results/analysis/primary" / f"family={family}" / "competence.parquet"
+            active = cfg.get("_active_model_label")
+            if active in cfg.get("scale", {}).get("models", {}):
+                analysis_root = REPO / "results/scale" / str(active) / "analysis/primary"
+                competence_key = str(active)
+            else:
+                analysis_root = REPO / "results/analysis/primary"
+                competence_key = family
+            competence_path = analysis_root / f"family={competence_key}" / "competence.parquet"
             rows.append(("A10 competence", str(competence_path.relative_to(REPO)), "PASS" if competence_path.is_file() else "FAIL"))
     headers = ("CHECK", "INPUT / COUNT", "STATUS")
     widths = [max(len(headers[index]), *(len(row[index]) for row in rows)) for index in range(3)]
@@ -264,7 +282,7 @@ def _preflight(
         entrypoint=Path(__file__),
     )
     print(format_checks(checks))
-    custom, failures = _input_table(cfg, source, records, selected_counts)
+    custom, failures = _input_table(cfg, source, records, selected_counts, allow_missing_scale_pd=not gpu)
     print("E8 input checks:")
     print(custom)
     if source == "primary":
@@ -577,6 +595,9 @@ def _run_family(
 ) -> dict[str, Any]:
     """Run all E8 settings for one model family and persist each unit as it completes."""
     start = time.perf_counter()
+    active_label = cfg.get("_active_model_label")
+    if active_label in cfg.get("scale", {}).get("models", {}) and not locks.scale_e8_allowed(cfg, str(active_label)):
+        raise RuntimeError(f"Scale E8 generation is locked until {active_label} Checkpoint-H and S_eval are committed")
     loaded = models.load(cfg, family, device="cuda")
     output_dir = REPO / (cfg["steering"]["trial_results_dir"] if source == "trial" else cfg["steering"]["results_dir"])
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -834,6 +855,19 @@ def _run_job(
     concepts: Mapping[str, Mapping[str, Any]], logger: logging.Logger, run_git: RunGit,
 ) -> int:
     """Run families serially, stop on first failed trial gate, and log a final summary."""
+    active_label = cfg.get("_active_model_label")
+    if active_label in cfg.get("scale", {}).get("models", {}) and source == "primary":
+        competent = len(records[FAMILIES[0]]["translation"])
+        if competent < 100:
+            from vilens.config import scale_paths
+            report_path = REPO / scale_paths(dict(cfg), str(active_label))["reports"] / "E8_not_estimable.json"
+            report_path.parent.mkdir(parents=True, exist_ok=True)
+            report_path.write_text(
+                json.dumps({"model_label": active_label, "status": "NOT ESTIMABLE", "n": competent, "minimum": 100}, indent=2) + "\n",
+                encoding="utf-8",
+            )
+            logger.info("E8 NOT ESTIMABLE: competent concepts=%d; minimum=100; no generation", competent)
+            return 0
     start = time.perf_counter()
     summary: dict[str, Any] = {
         "utc_start": _utc_now(), "source": source,
@@ -879,10 +913,16 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--config", default="configs/experiments.yaml")
     parser.add_argument("--source", choices=("trial", "primary"), required=True)
     parser.add_argument("--preflight-only", action="store_true")
+    parser.add_argument("--model", help="one original family or registered scale model label")
+    parser.add_argument("--equiv-fwd", action="store_true", help="isolate original forward replication outputs")
     args = parser.parse_args(argv)
     from vilens.config import load_config
 
     cfg = load_config(args.config)
+    global FAMILIES
+    cfg, active_family = configure_forward_scope(cfg, args.model, equiv_fwd=args.equiv_fwd, repo=REPO)
+    if active_family is not None:
+        FAMILIES = (active_family,)
     logger = logging.getLogger("job_ps_steer")
     logger.setLevel(logging.INFO)
     logger.propagate = False
@@ -892,7 +932,14 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         records, concepts, selected_counts = _prepare_records(cfg, args.source)
         run_git = capture_run_git(REPO, cfg)
-        if not _preflight(cfg, args.source, records, selected_counts, logger, gpu=not args.preflight_only):
+        preflight_cfg = cfg
+        if args.preflight_only and args.equiv_fwd:
+            # The isolated P-D replication does not exist before the job; validate E8's
+            # unchanged input contract against the committed original P-D units.
+            import copy
+            preflight_cfg = copy.deepcopy(cfg)
+            preflight_cfg["pd"]["results_dir"] = "results/pd"
+        if not _preflight(preflight_cfg, args.source, records, selected_counts, logger, gpu=not args.preflight_only):
             logger.error("E8 preflight failed; no model weights loaded")
             return 2
         result = steer.run_if_not_preflight(

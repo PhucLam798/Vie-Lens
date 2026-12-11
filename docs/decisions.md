@@ -333,3 +333,191 @@ A4, A4b, A6, A9, A10, A11 and A12, as written in `docs/experiments.md` §3 (A7 =
 - Slurm profile per step (named in each task).
 - Competence scoring for shared Russian sources: specified in v1.4 A10 (see OPS-8).
 - X1 (human): create the tag `prereg-v1.4` on the T06 commit; after E1 passes, set `prereg.test_items_unlocked: true`.
+
+### OPS-50 — Post-hoc exploratory analyses A/B/C
+
+Decided by: human. Date: 2026-10-22. Post-hoc exploratory analyses A (LA calibration), B (token-count analysis), and C (other-language steering control) are conducted after Checkpoint H and E6–E9. Frozen verdicts and primary outputs remain unchanged. Specification: `docs/posthoc_spec.md`.
+
+### OPS-51 — POSTHOC-ABC input amendment 1
+
+Decided by: human. Date: 2026-10-22. Before any post-hoc computation, amend `docs/posthoc_spec.md` as “Amendment 1 (2026-10-22, before any computation)”: rebuild A's directions and baselines from stored P-D residuals using the existing LA functions, resolve A test-query residuals through the primary P-L unit plan, define A2's Vietnamese baseline from the P-D validate rows, and update A0 to compare rebuilt LA against both primary stored sources. For C, classify TARGET_L against the single registered target form with no alternatives, retain Vietnamese alternatives under A10, and report the descriptive `zh_script_any` rate. This does not change frozen verdicts or primary outputs.
+
+### OPS-52 — POSTHOC-ABC Amendment 2: English-arm classification bug fix
+
+Decided by: human. Date: 2026-10-22. Record the C English-arm classification correction in `docs/posthoc_spec.md` under “Amendment 2 (2026-10-22): C English-arm classification bug fix”: use the A10 class unchanged for English-arm items; `TARGET_L` for English is equivalent to A10 EN. Generated strings remain unchanged; recompute only derived classes, rates, and contrasts.
+
+### OPS-53 — OPS-47 reversed: R5 tuned-lens robustness check
+
+Decided by: human. Date: 2026-10-22. OPS-47 reversed: R5 (D8) is run as specified in docs/r5_spec.md. Decided after Checkpoint H, E6–E9 and post-hoc A/B/C; specification fixed before any packing or training. Corpus = Wikipedia 20231101 (wikimedia/wikipedia @ b04c8d1ceb2f5cd4588862100d08de323dccfbaa) for all five languages, via the pre-specified fallback (no FineWeb English train shard found). Frozen verdicts unchanged; R5 is reported as a registered robustness check run late.
+
+The Job 1 time limit is requested as 72:00:00 before submission; the in-job five-step trial selects only `tokens_per_step` under the existing 36-hour projection rule. Checkpoints are written every 25 steps, retaining the latest two. If Job 1 times out or crashes, resubmission with `--resume` requires fresh human approval. If the 72-hour Job 1 remains pending for more than two hours, report it without changing the request.
+
+### OPS-54 — R5 attempt 1 invalid; rerun registered procedure (decided by: human, 2026-10-26)
+
+R5 attempt 1 (Job 5300) is invalid: translators labelled 1–27 were trained/evaluated on block outputs 2–28 (off-by-one); training gradients were correctly averaged over non-BOS positions across 128 equal-size sequences, but the CSV summed 128 sequence means without dividing by 128 (layer-1 step-250 log 440.739 vs per-token mean ≈3.443). Its T1 failure (at label 27 = block 28) and the resulting Adam fallback are void; the one-time fallback remains unspent. Attempt 2 reruns the full registered procedure (SGD → T1 → fallback only if T1 genuinely fails → scoring/R0) with the same specification. Found before any tuned-lens scoring or analysis.
+
+### OPS-55 — R5 attempt 2 reuses independent attempt-1 SGD layers (decided by: human, 2026-10-26)
+
+Attempt 2 reuses the attempt-1 SGD translators for blocks 2–27 (correctly trained, mislabelled) and trains block 1 under identical settings; equivalence rests on per-layer independence, verified by test `test_training_translators_are_independent_across_layers`. Attempt-1 labels 1–26 map to attempt-2 labels 2–27; old label 27 (block 28) is discarded. Attempt-2 runs corrected T1 and then scoring/R0. A genuine T1 failure requires a separate approved full 27-layer Adam job; the one-time fallback remains available.
+### OPS-56 — 2026-10-27 — E8 rate confidence intervals (descriptive; decided by: human)
+Recorded before any interval is computed. For every rate in reports/E8_rates.csv (the three original base models; each layer × setting × outcome class, and the unsteered baseline where present), a Wilson score 95% interval is computed from the per-item classifications stored by the primary E8 run (results/ps/), with n = the number of scored items in that cell. The recomputed point rates must equal reports/E8_rates.csv exactly; any difference stops the computation. Rows at the k = 1 flip-peak layer (OPS-27-5) are flagged "selected peak": their interval does not account for the selection of that layer. Descriptive only: no decision rule, no Holm family; no frozen output, verdict or E8 number changes. Outputs: reports/E8_rate_ci.csv and reports/E8_rate_ci.md. The v1.5 scale extension registers the same summary for its models.
+
+### OPS-57 — 2026-10-27 — v1.5 scale extension registered (decided by: human)
+Pre-registration v1.5 (`docs/prereg/v1.5_scale_extension.md`) registers six further checkpoints of the three study families (gemma-3-12b-pt, Qwen3-8B-Base, Llama-3.1-8B; gemma-3-1b-pt, Qwen3-1.7B-Base, Llama-3.2-1B) at the revisions and caches listed in its §1, the steps they run, the extension criteria S0–S5 and the interpretation rule. It is frozen by the git tag `prereg-v1.5-scale`, created before any forward pass of these models. Thresholds of S2–S5 were chosen after seeing the three original models, as the registration declares. The original verdicts (OPS-26), the Version C abstract obligation and all v1.4 outputs are unchanged. The user model cache `/datastore/luannt/shared/models` holds the three small checkpoints (AGENTS.md rules 2, 4, 20, 21).
+
+### OPS-58 — 2026-10-28 — v1.5: Holm family for the scale models; Gemma 12B compute profile (decided by: human)
+Recorded before any scale-model forward pass and before any scale result exists.
+1. Holm family (a) (OPS-14-10) for the v1.5 scale models is formed per size tier, mirroring the original three-model family: the large tier (gemma12b, qwen8b, llama8b) and the small tier (gemma1b, qwen1p7b, llama1b) each form one family of 3 models × 5 readout languages = 15 tests per format, computed once all models of that tier that passed E1 have core outputs. If a tier model is excluded at E1, its family has 5 fewer tests, and this is stated. Scale-model tests are never pooled with the original models' family.
+2. Holm-adjusted values are reported only; they are not an input to the Checkpoint H verdict (OPS-14-9) or to criteria S0–S5 (verified in SCALE-S3b-fix B1). Each scale model's Checkpoint H rule table and S0–S4 evaluation table may therefore be produced and committed before its tier's Holm table; the tier Holm table is added when complete.
+3. gemma-3-12b-pt runs its GPU steps on the `full` profile (7g.141gb) instead of the planned `large`; this changes the GPU slice only, not any computation, batch rule or input. Each submission is still approved by the human.
+
+### OPS-59 — 2026-10-29 — v1.5 equivalence-gate comparison rules (decided by: human)
+Recorded after the first complete equivalence run on the ORIGINAL models (job 7003) and before any scale-model forward pass or scale result. Registration §7 requires the generalised code to reproduce the original summary outputs exactly. Job 7003 reproduced 50 of 63 compared files exactly, including every Checkpoint H, E2–E5 rule, landmark and Holm table, the R2 tables, the post-hoc C tables and the E8 rate and rate-CI tables. The remaining differences were (a) a provenance column recording the producing run (`code_tree_sha256` in E2-E5_e2_units.csv), (b) source-row pointers in B_rules.csv caused by a pre-filtered input, and (c) floating-point differences of at most 9.4e-8 in post-hoc A (A_summary.csv, A_vibase_curves.csv), 1.2e-10 in the E5 gate's c_random, and 3.6e-15 in E8_delta.csv CI bounds. The gate is applied as follows:
+1. Columns that identify the producing run rather than a computed quantity (`code_tree_sha256`, `git_commit`, dirty flags, timestamps, job ids, host names) are excluded from the comparison and listed in the gate report.
+2. All other columns of all files must be exactly equal, including source-row pointers (the equivalence run reads the same input layout as the original), with one exception: numeric cells in A_summary.csv, A_vibase_curves.csv, E5_gate.csv and E8_delta.csv pass if |Δ| ≤ 1e-6, provided every non-numeric column and every flag, class, pass/fail and outcome column of those files is exactly equal.
+3. The exception is used only after a rerun with the original runs' thread settings has been tried; the gate report lists every cell that needed it, with its |Δ|.
+4. Nothing else in the registration changes. No scale result exists when this rule is recorded.
+
+### OPS-60 — 2026-10-29 — v1.5: E1 for the 8B models on `full` (decided by: human)
+Recorded before any scale-model forward pass. E1's residual gate includes a float32-weights run (OPS-9, item 1b), which needs about 4 bytes per parameter: about 32.8 GB for Qwen3-8B-Base and 32.1 GB for Llama-3.1-8B before activations (twice their bf16 safetensors sizes in SCALE-S2PREP), above 80% of the `normal` slice. E1 for qwen8b and llama8b therefore runs on `full`, in the same job as gemma12b (OPS-58 item 3). This changes the GPU slice only; batch sizes, inputs, gates and computations are unchanged. Their other steps keep the planned `normal` profile unless a measured need arises.
+
+### OPS-61 — 2026-10-29 — v1.5: E1 profile availability race (decided by: human)
+Before any scale-model forward pass, run the same ordered large-tier E1 audit once on `full` and once on `large`, each with a 3-hour limit, when both profile slots are available. The `large` duplicate is an explicit profile deviation from OPS-60 for this E1 availability race only; inputs, batch sizes, gates and computations remain unchanged. Isolate each job's units and summary under `results/scale/<label>/e1/runs/<job_id>/`. Keep the first of these two new jobs to reach RUNNING and cancel only the other duplicate after reporting both job IDs. Never cancel or otherwise touch job 6637. The human accepts the projected Gemma 12B fp32 peak of about 66.8 GiB (above 80% of the `large` slice) for this duplicate; if E1 fails or the job has a runtime error, preserve and report it without changing gates or resubmitting.
+
+### OPS-62 — 2026-10-30 — v1.5: small-model E1 before the large-model E1 (decided by: human)
+Recorded before any scale-model forward pass. Registration §1 states that the large models run first. The large-model E1 jobs (7282 on `large`, 7283 on `full`; OPS-61) are pending for lack of resources while the `small` slice is free. E1 for the three small models (directions split only; no test item) therefore runs now on `small`; its projected float32-weights peaks (about 4.0 GB gemma-3-1b-pt, 6.9 GB Qwen3-1.7B-Base, 4.9 GB Llama-3.2-1B, twice their bf16 safetensors sizes, plus activations) are below 80% of the slice. No other small-model step runs before the corresponding large-model step unless a later OPS item says so. Every registered model is still reported in full; no criterion, threshold, item set or analysis changes, and the small models remain descriptive (§5).
+
+### OPS-63 — 2026-10-30 — v1.5: small-model steps may run alongside the large-model step (decided by: human)
+OPS-62 ran the small-model E1 before the large-model E1. From P-D onward, a small-model step may run on `small` once every large-model job of the same step has been submitted, instead of waiting for those jobs to finish. The code for every step is frozen at the commit the large-model jobs use; any code change still requires its own OPS item and applies to all models of that step. The small models remain descriptive (registration §5). No criterion, threshold, item set or analysis changes.
+
+### OPS-64 — 2026-10-31 — v1.5: gemma-3-12b-pt may run on `large` (decided by: human)
+OPS-58 assigned the gemma-3-12b-pt GPU steps to `full`. From P-L onward, a gemma-3-12b-pt job may instead run on `large` (MIG 3g.71gb) when its projected peak GPU memory, taken from measured stage peaks with a 30% margin, is below 80% of that slice (56.8 GB); otherwise it runs on `full`. Job 7810 (P-D on `full`) is unaffected. The profile is recorded in every provenance sidecar. No computation, batch size, item set, criterion or analysis changes.
+
+### OPS-65 — 2026-10-31 — v1.5: E0-equivalence check not applicable to scale-model P-L trials (decided by: human)
+The P-L trial compares its outputs with stored E0 pilot outputs for the same checkpoint. No E0 pilot is registered for the v1.5 scale checkpoints, an original checkpoint's E0 table is not a valid reference for a different checkpoint (job 7846 failed on this key mismatch), and the E0 and P-L paths call the same functions, so an in-job reference would compare the code with itself. For scale labels this check is therefore reported as NOT APPLICABLE. Code-path equivalence of the generalised code rests on the equivalence gate (job 7037), the original-model forward replication (job 7145) and each scale model's E1-2 lens-versus-logits check. Every other trial check (in-process determinism, fresh-unit determinism, row counts, resume) is unchanged. Original labels are unaffected. No criterion, threshold, item set or analysis changes.
+
+### OPS-66 — 2026-10-31 — v1.5: OPS-63 ordering when a large-model job is still queued (decided by: human)
+OPS-63 lets a small-model step run once every large-model job of the same step has been submitted. When a large model's job for that step cannot yet be submitted because its prerequisite job (for example its P-L trial) is still queued, that model no longer blocks the small models: the small-model step may run once every large-model job of that step that can be submitted has been submitted. The remaining large-model job is submitted as soon as its prerequisite passes. As OPS-63 states, any code change still requires its own OPS item and applies to every model of the step. No criterion, threshold, item set or analysis changes.
+
+### OPS-67 — 2026-10-31 — v1.5: scale routing and tier grouping for the analysis entrypoints (decided by: human)
+The SCALE-S3 equivalence gate (job 7037) exercised the analysis steps (E2 M1, E2–E5 core, A10, C1, Checkpoint H, post-hoc A and B, R2, E5 gate) only for the original labels. For the scale labels, the E2 M1 input resolver still pointed at the original P-L results and the grouped Checkpoint H/Holm, R2 and E5-gate entrypoints accepted only the original three labels (SCALE-S6a). These entrypoints now route scale labels to results/scale/<label>/ and accept a registered size tier (large or small) as the group, with Holm per tier as OPS-58 states. Only paths and group membership change. Before any scale analysis output existed, the changed code reproduced the original models' grouped outputs under the OPS-59 comparison rules. No formula, statistic, threshold, item set, Holm family definition or aggregation changes.
+
+### OPS-68 — JSON run metadata in the OPS-67 equivalence comparison (human, 2026-11-02)
+Recorded after comparator job 8579 and before any scale-model analysis output or any scale S0–S5 result. The
+OPS-67 comparator also compares the per-family `core_summary.json` files, which the OPS-59 gate (job 7037) did not
+compare. The complete leaf diff (`reports/scale/_equiv_ops67_r4/core_summary_diff.csv`) shows 33 differing leaves
+over the three original families, all run metadata: `executed_commit` (3), `wall_time_seconds` and
+`peak_rss_bytes` (6), and `outputs[*]` path strings (24) that differ only by the equivalence scratch root. Every
+computed value, row count and the frozen analysis commit are equal. The comparison is applied as follows:
+1. In JSON tables, `executed_commit` is a producing-run identifier under OPS-59 item 1 (as `git_commit`) and is
+   excluded.
+2. `wall_time_seconds` and `peak_rss_bytes` measure the run rather than a computed quantity and are excluded in the
+   same way.
+3. Path strings are not excluded: they are compared exactly after substituting the registered original → scratch
+   root mapping; any other path difference fails.
+4. Every other JSON leaf must be exactly equal. The gate report lists every excluded and every root-mapped leaf.
+5. Nothing else in the registration, OPS-59 or the analysis code changes. No scale result exists when this rule is
+   recorded.
+
+### OPS-69 — scale-label input routing uses the registered family key (human, 2026-11-02)
+Recorded after the OPS-67 original-model equivalence PASS (comparator job 8616) and before any scale-model analysis output or any scale S0–S5 result. The P-D and P-L writers stored each scale model's outputs under `results/scale/<label>/` with file names and row keys that use the model's registered family key (for example `family=gemma` for gemma12b), while the OPS-67 analysis resolvers expected the label (`family=gemma12b`); the first scale E2 M1 preflight stopped on this (SCALE-S6i). For the original models label and family coincide, so the OPS-67 equivalence could not detect it. The rule:
+1. For a scale label, analysis resolvers and row selectors locate and select its inputs under `results/scale/<label>/` by the registered `models.scale.<label>.family` value; outputs stay under the label's (or tier's) roots.
+2. For the original models the mapping is the identity.
+3. No formula, statistic, threshold, item set, seed, RNG key string, aggregation or computed value changes. The validated P-D and P-L files are not renamed, copied or rewritten.
+4. The change is proven by a complete original-model equivalence rerun under OPS-59 and OPS-68 before any scale analysis output.
+
+### OPS-70 — family-keyed behaviour for scale labels (human, 2026-11-02)
+Recorded after the OPS-69 equivalence PASS (comparator job 8853) and before any scale-model analysis output or any
+scale S0–S5 result. Scale E2 M1 job 8890 failed with `Unknown tokenizer family: qwen8b`
+(`src/vilens/analysis/m1.py:17`): sites where the registered family selects behaviour received the scale label.
+OPS-69 covered input paths and row selectors only. The rule:
+1. Every site listed in `reports/scale/family_key_audit.csv` (tokenizer-family logic, derived-manifest lookups,
+   keyed RNG stream strings, family-keyed configuration) receives the registered `models.scale.<label>.family` for a
+   scale label, as registration §1 (identical tokenizers; frozen manifests apply unchanged) and §2 (keyed streams use
+   the family's key string) require.
+2. For the original models the mapping is the identity. Output roots and output labels stay per label.
+3. No formula, statistic, threshold, item set, seed, RNG key string or computed definition changes.
+4. The change is proven by a complete original-model equivalence rerun under OPS-59 and OPS-68 before any scale
+   analysis output; a no-weights logic dry run of every listed site for every scale label is part of each stage's
+   preflight from now on.
+
+### OPS-71 — sites missed by OPS-69 (human, 2026-11-03)
+Recorded after the OPS-70 equivalence PASS (job 9103) and the scale E2 M1 outputs, and before any scale tier-stage
+output or any scale S0–S5 result. The small-tier runner (job 9203) stopped at the E5-gate preflight of
+`scripts/a6_directions.py`, which builds P-D input names with the scale label (`family=gemma1b`) while the stored files
+use the registered family (`family=gemma`). The OPS-69 site list had not included this resolver. The rule:
+1. OPS-69 applies unchanged to every site marked WRONG in `reports/scale/path_key_sweep.csv`; nothing else changes.
+2. For the original models the mapping is the identity; no formula, statistic, threshold, item set, seed, RNG key
+   string, aggregation or computed value changes.
+3. A static test fails if any input-path construction for P-D or P-L in the analysis code bypasses the OPS-69 helper.
+4. The change is proven by a complete original-model equivalence rerun under OPS-59 and OPS-68 before any scale
+   tier-stage output. The completed scale E2 M1 outputs are unaffected if the M1 code path is unchanged (Part B3).
+
+### OPS-72 — scale-only code paths: undefined names and label-keyed analysis inputs (human, 2026-11-04)
+Recorded after scale LARGE-tier runner job 9648 failed in grouped Checkpoint H (`NameError: name 'cfg' is not defined`,
+`scripts/analyze_core.py:3304`, a branch reached only for scale labels) and before any scale Checkpoint H, S0–S4 or
+S5 result. The rule:
+1. Every undefined name listed in `reports/scale/undefined_names.csv` is bound to the value the surrounding code
+   already uses (for `_collect_e2_summary`, the caller's configuration object); no new logic.
+2. Scale-label reads of analysis outputs (core/competence tables, M1 outputs) use the scale label and its label root;
+   reads of P-D/P-L inputs keep the registered family (OPS-69, OPS-71). This covers the sites recorded as
+   `DEFERRED_S7_LABEL` (`job_ps_steer.py:90`, `:226`; `job_posthoc_c.py:166`).
+3. For the original models every path and value is unchanged; no formula, statistic, threshold, item set, seed, RNG
+   key string, aggregation or computed value changes.
+4. A static test fails if any analysis module references an undefined global name. The change is proven by a complete
+   original-model equivalence rerun under OPS-59 and OPS-68 before any scale tier-stage output.
+5. The LARGE tier is rerun fresh after job 9648's outputs are archived; its core/competence/C1 outputs are compared
+   with 9648's for exact equality and the result is reported.
+
+### OPS-73 — scale tier stages read analysis outputs from, and write only to, label/tier roots (human, 2026-11-04)
+Recorded after LARGE-tier runner job 9681 failed in R2 (`Primary A6 gate does not cover 1..N for gemma12b/repetition`,
+`scripts/analyze_core.py:587` via `scripts/analyze_r2.py:380`) and grouped Checkpoint H wrote its provenance sidecar
+into the original results tree (jobs 9648, 9681), before any scale R2, S0–S4 or S5 result. The rule:
+1. Every site marked WRONG in `reports/scale/output_root_sweep.csv` reads analysis outputs from, and writes outputs and
+   sidecars to, the scale label or tier root (OPS-72 item 2 extended to writes).
+2. For the original models every path and value is unchanged; no formula, statistic, threshold, item set, seed, RNG
+   key string, aggregation or computed value changes.
+3. The tier runner fails a stage if any file newer than the stage's start appears outside `results/scale/`,
+   `reports/scale/` or `logs/`.
+4. The two stray sidecars are moved from the original tree into `results/scale/_archive/stray_sidecars/` (hash manifest).
+5. The change is proven by a complete original-model equivalence rerun under OPS-59 and OPS-68; the LARGE tier is then
+   rerun fresh after job 9681's outputs are archived.
+
+### OPS-74 — E8 and post-hoc C readers use registered family keys (human, 2026-11-05)
+Scale E8 and post-hoc C analysis outputs remain under each model label's registered root, while input filenames and
+stored table keys use the registered family key. Readers resolve family-keyed E8 and C units through the OPS-69
+resolver. Original-model paths remain unchanged because their label and family keys are identical. If both label-keyed
+and family-keyed files exist under one root, the reader fails rather than choosing between them. Bootstrap and RNG keys
+remain family strings; no model-generation writer, formula, statistic, threshold, item set or aggregation changes. The
+reader change is checked by the OPS-59/68 original-model equivalence harness before scale C outputs.
+
+### OPS-76 — post-hoc C peak-layer iteration follows the active model scope (human, 2026-11-06)
+When `_peak_layers()` is called without an explicit label set, it uses the runtime `FAMILIES` narrowed by the active
+single-label run. This keeps the C preflight and generation gate within that model's registered family; the original
+three-family run remains unchanged. No C output, formula, statistic, threshold, RNG key, or aggregation changes.
+
+### OPS-75 — S5 reads the stored post-hoc C confidence intervals (human, 2026-11-05)
+The S5 evaluator reads the committed C_rates and C_contrasts tables and applies v1.5 registration §4: HOLDS iff the
+norm-matched French TARGET-rate lower 95% bound is at least 0.50 and the paired TARGET_L-minus-EN-arm-EN contrast
+lower 95% bound is at least -0.20; n below 100 or missing inputs yield NOT EVALUABLE. It computes no statistic and
+does not write or replace any S0-S4 lock or tier table. Before scale C outputs, the original-model results must match
+the committed S5 facts in docs/scale_s2_facts.md exactly.
+
+### OPS-77 — C0 stored E8 lookup follows the active scale label (human, 2026-11-07)
+In `job_posthoc_c.py:73–75`, `_c_results_root()` consulted `current_scope(cfg)`, but the C entrypoint's scale path uses
+`configure_forward_scope()` and records its label root in `_ACTIVE_SCOPE` without installing `_analysis_scope` in
+`cfg`. The helper therefore fell back to `results/ps/` for a scale run while C0 records and reports were label-scoped.
+The 7 llama8b C0 IDs absent from the original family selection were consequently reported `MISSING_STORED`, although
+all 20 exist in the label's stored E8 output. Resolve the C input root from `_ACTIVE_SCOPE` first, retain
+`current_scope(cfg)` for summary callers, and add the `c0_stored_coverage` preflight check.
+
+The lookup change is isolated to scale input-root resolution. Original runs still resolve to `results/`, with the
+same family key, layer, arm, k, selected IDs, stored rows and computations. Original-file C0 IDs and lookup paths are
+compared before/after in SCALE-S7j F2b. OPS-59/68 equivalence exercises the three original full C arms but not their
+C0 gate: Amendment 1 excludes C0 from equivalence, so F2b explicitly verifies that the original C0 lists and paths
+remain identical.
+
+OPS-78 (2026-11-09; human amendment approved before any scale-label C target-language rate, contrast or S5 value was viewed by the human or the planner): raw_en gate for scale labels. The C arms generate with the configured family batch size (docs/posthoc_spec.md:9,63; job_posthoc_c.py:397–407), as for the three original models. E8 k1 generation uses the batch mode selected by its batch-equivalence check (OPS-27; job_ps_steer.py:633–635), which selected unbatched generation for gemma (299/300), qwen (298/300), llama (298/300), gemma12b (297/300), qwen8b (298/300), llama8b (298/300), qwen1p7b (296/300) and llama1b (298/300). The C raw_en arm therefore need not reproduce E8 string-for-string; for the original models it matched gemma 298/300, qwen 298/300, llama 300/300 strings with equal EN counts (SCALE-S7k D2). For scale labels, the job_posthoc_c.py resummarize gate requires the raw_en posthoc EN count to equal its A10 EN count (the Amendment 2 classification check); the C0 20/20 generation gate is unchanged; the raw_en vs E8 EN counts and item-level differences are reported descriptively per label in reports/scale/<label>/posthoc/C_raw_en_vs_E8.csv and are not a gate. Original-model behaviour is unchanged. No threshold, statistic, item set, arm, layer rule or S5 criterion changes. Seen before approval: llama8b raw_en EN 264/300 vs E8 265/300 and the single differing item (95cd05b59d6e), SCALE-S7k.
+
+OPS-79 — Public code release v1.1 and private full archive (human decision, 2026-12-08). The public repo PhucLam798/Vie-Lens receives release v1.1 (branch release-v1.1, tag v1.1): code, configs, frozen derived inputs, specs, pre-registrations including v1.5, tests and the reproduction guide; no results, logs or restricted data; pushed by the human. The complete project state minus keys, restricted inputs (rule 48), caches, weights and re-downloadable public copies is archived in the PRIVATE Hugging Face dataset tarudesu/viLens-full, which is never made public. No analysis or reported number changes.
+

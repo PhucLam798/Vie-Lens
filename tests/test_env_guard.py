@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import sys
+import os
+import subprocess
+from pathlib import Path
 from collections.abc import Iterator
 
 import pytest
@@ -93,3 +96,41 @@ def test_heavy_import_detection(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setitem(sys.modules, "torch", object())
     with pytest.raises(EnvGuardError, match="torch"):
         check_no_heavy_imports()
+
+
+def _guard_subprocess_env() -> dict[str, str]:
+    """Return the required paths for isolated entrypoint-import subprocesses."""
+    repo = Path(__file__).resolve().parents[1]
+    env = os.environ.copy()
+    env.update(good_environment())
+    env["PYTHONPATH"] = os.pathsep.join((str(repo / "src"), str(repo)))
+    env["TOKENIZERS_PARALLELISM"] = "false"
+    env["RAYON_NUM_THREADS"] = "2"
+    return env
+
+
+def test_pipeline_style_scoring_import_reuses_successful_guard() -> None:
+    """A stage module imported after Torch reuses the pipeline's first guard."""
+    repo = Path(__file__).resolve().parents[1]
+    code = (
+        "from vilens import env_guard; env_guard.guard(offline=True); "
+        "import torch; import job_r5_score; "
+        "assert callable(job_r5_score.run_score_stage)"
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", code], cwd=repo, env=_guard_subprocess_env(),
+        capture_output=True, text=True, timeout=60,
+    )
+    assert result.returncode == 0, result.stderr
+
+
+def test_first_guard_still_fails_after_heavy_import() -> None:
+    """A fresh process cannot make its first guard call after importing Torch."""
+    repo = Path(__file__).resolve().parents[1]
+    code = "import torch; from vilens import env_guard; env_guard.guard(offline=True)"
+    result = subprocess.run(
+        [sys.executable, "-c", code], cwd=repo, env=_guard_subprocess_env(),
+        capture_output=True, text=True, timeout=60,
+    )
+    assert result.returncode == 2
+    assert "Heavy imports already loaded: torch" in result.stderr

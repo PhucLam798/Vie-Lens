@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import subprocess
 from pathlib import Path
 from typing import Any, Iterable
@@ -9,6 +10,74 @@ from typing import Any, Iterable
 
 class IntegrityLockError(RuntimeError):
     """Raised when an integrity lock does not permit the requested operation."""
+
+
+def _scale_tag_commit(cfg: dict[str, Any], repo_root: str | Path | None = None) -> str | None:
+    """Return the registered scale tag commit only when its file hash and ancestry match."""
+    root = Path(repo_root or cfg.get("paths", {}).get("repo_root", "."))
+    scale = cfg.get("scale", {})
+    tag = scale.get("registration_tag")
+    relative = scale.get("registration_file")
+    expected = scale.get("registration_sha256")
+    if not all(isinstance(value, str) and value for value in (tag, relative, expected)):
+        return None
+    try:
+        tag_commit = subprocess.run(
+            ["git", "rev-parse", "--verify", f"refs/tags/{tag}^{{commit}}"],
+            cwd=root, check=True, capture_output=True, text=True,
+        ).stdout.strip()
+        ancestor = subprocess.run(
+            ["git", "merge-base", "--is-ancestor", tag_commit, "HEAD"], cwd=root, check=False
+        )
+        if ancestor.returncode != 0:
+            return None
+        registration = subprocess.run(
+            ["git", "show", f"{tag}:{relative}"], cwd=root, check=True, capture_output=True
+        ).stdout
+    except (OSError, subprocess.CalledProcessError):
+        return None
+    if hashlib.sha256(registration).hexdigest() != expected:
+        return None
+    return tag_commit
+
+
+def scale_weights_allowed(cfg: dict[str, Any], repo_root: str | Path | None = None) -> bool:
+    """Return whether the exact v1.5 registration tag is present, ancestral, and hash-valid."""
+    return _scale_tag_commit(cfg, repo_root) is not None
+
+
+def scale_registration_tag_commit(
+    cfg: dict[str, Any], repo_root: str | Path | None = None
+) -> str | None:
+    """Return the validated registration tag's commit for scale provenance."""
+    return _scale_tag_commit(cfg, repo_root)
+
+
+def scale_e8_allowed(cfg: dict[str, Any], label: str, repo_root: str | Path | None = None) -> bool:
+    """Require the scale Checkpoint-H and S evaluation tables to be committed and clean."""
+    root = Path(repo_root or cfg.get("paths", {}).get("repo_root", "."))
+    if label not in cfg.get("scale", {}).get("models", {}):
+        return False
+    reports_root = str(cfg["scale"].get("reports_root", "reports/scale")).rstrip("/")
+    for filename in ("checkpoint_h_rules.csv", "S_eval.csv"):
+        relative = f"{reports_root}/{label}/{filename}"
+        tracked = subprocess.run(
+            ["git", "ls-files", "--error-unmatch", relative], cwd=root,
+            check=False, capture_output=True,
+        )
+        committed = subprocess.run(
+            ["git", "cat-file", "-e", f"HEAD:{relative}"], cwd=root, check=False,
+            capture_output=True,
+        )
+        clean = subprocess.run(
+            ["git", "status", "--porcelain", "--", relative], cwd=root,
+            check=False, capture_output=True, text=True,
+        )
+        if tracked.returncode != 0 or committed.returncode != 0 or clean.returncode != 0 or clean.stdout:
+            return False
+        if not (root / relative).is_file():
+            return False
+    return True
 
 
 def ensure_model_access_allowed(cfg: dict[str, Any], records: Iterable[dict[str, Any]]) -> None:

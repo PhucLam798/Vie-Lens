@@ -17,12 +17,41 @@ import numpy as np
 import pandas as pd
 import pyarrow.parquet as pq
 
-from vilens.config import load_config
+from vilens.config import load_config, scale_paths
+from vilens.scale_analysis import AnalysisScope, apply_analysis_selection, current_scope, input_unit_path, scoped_output_root
 
 FAMILIES = ("gemma", "qwen", "llama")
 FORMATS = ("repetition", "translation")
 POOLINGS = ("last", "mean")
 LANGUAGES = ("vi", "en", "zh", "fr", "id")
+_ACTIVE_SCOPE: AnalysisScope | None = None
+
+
+def _reports_root(repo: Path) -> Path:
+    """Resolve the selected report root while preserving legacy output paths."""
+    return _ACTIVE_SCOPE.reports_root if _ACTIVE_SCOPE and _ACTIVE_SCOPE.reports_root else repo / "reports"
+
+
+def _rng_model(model: str) -> str:
+    """Use a scale model's family key while preserving all original keys."""
+    return _ACTIVE_SCOPE.rng_key if _ACTIVE_SCOPE and _ACTIVE_SCOPE.scale else model
+
+
+def _pd_root(cfg: Mapping[str, Any], repo: Path, family: str) -> Path:
+    """Resolve one scale model's P-D units while retaining original paths."""
+    if family in cfg.get("scale", {}).get("models", {}):
+        return repo / scale_paths(dict(cfg), family)["results"] / "pd"
+    return repo / str(cfg["pd"]["results_dir"])
+
+
+def _compute_la_in_scope(core: Any, scope: AnalysisScope | None, **kwargs: Any) -> Any:
+    """Run the shared LA calculation with R2's selected report/result scope."""
+    previous_scope = core._ACTIVE_SCOPE
+    core._ACTIVE_SCOPE = scope
+    try:
+        return core._compute_la_source(**kwargs)
+    finally:
+        core._ACTIVE_SCOPE = previous_scope
 OUTPUTS = (
     "reports/R2.md",
     "reports/R2_directions.csv",
@@ -105,15 +134,22 @@ def preflight(cfg: Mapping[str, Any], *, repo: Path = REPO) -> tuple[str, bool]:
     from scripts import analyze_core as core
 
     rows: list[tuple[str, str, str]] = []
-    pd_root = repo / str(cfg["pd"]["results_dir"])
     n_layers_by_family: dict[str, int] = {}
     width_by_family: dict[str, int] = {}
-    for family in FAMILIES:
+    families = (
+        [str(value) for value in cfg["pd"]["families"]]
+        if _ACTIVE_SCOPE is not None
+        else list(FAMILIES)
+    )
+    for family in families:
+        pd_root = _pd_root(cfg, repo, family)
         family_ok = True
         observed = []
         for fmt in FORMATS:
-            stem = f"family={family}__format={fmt}__pass=pd__source=matched"
-            parquet = pd_root / f"{stem}.parquet"
+            parquet = input_unit_path(
+                pd_root, cfg, family,
+                f"family={{family}}__format={fmt}__pass=pd__source=matched.parquet",
+            )
             array_path = parquet.with_suffix(".resid.npy")
             try:
                 table = pq.read_table(parquet, columns=["row", "lang", "split"])
@@ -136,13 +172,13 @@ def preflight(cfg: Mapping[str, Any], *, repo: Path = REPO) -> tuple[str, bool]:
             width_by_family[family] = int(shape[2])
             family_ok &= observed[0] == observed[1]
 
-        flores_parquet = pd_root / f"family={family}__pass=pd__source=flores.parquet"
+        flores_parquet = input_unit_path(pd_root, cfg, family, "family={family}__pass=pd__source=flores.parquet")
         flores_ok = True
         flores_shapes: list[tuple[tuple[int, ...], str]] = []
         for pooling in POOLINGS:
             try:
                 index = pq.read_table(flores_parquet, columns=["row", "lang", "split"]).to_pandas()
-                path = pd_root / f"family={family}__pass=pd__source=flores.{pooling}.npy"
+                path = input_unit_path(pd_root, cfg, family, f"family={{family}}__pass=pd__source=flores.{pooling}.npy")
                 shape, dtype = _npy_shape(path)
                 okay = (
                     len(index) == int(cfg["pd"]["expected_flores_records"])
@@ -165,10 +201,10 @@ def preflight(cfg: Mapping[str, Any], *, repo: Path = REPO) -> tuple[str, bool]:
         rows.append(("P-D FLORES arrays", family, "PASS" if flores_ok else "FAIL"))
 
     try:
-        gate = pd.read_csv(repo / "reports/E5_gate.csv")
-        e5 = pd.read_csv(repo / "reports/E2-E5_e5.csv")
+        gate = pd.read_csv(_reports_root(repo) / "E5_gate.csv")
+        e5 = pd.read_csv(_reports_root(repo) / "E2-E5_e5.csv")
         gate_ok = True
-        for family in FAMILIES:
+        for family in families:
             n_layers = n_layers_by_family.get(family, -1)
             for fmt in FORMATS:
                 selected = gate.loc[
@@ -187,7 +223,7 @@ def preflight(cfg: Mapping[str, Any], *, repo: Path = REPO) -> tuple[str, bool]:
         primary_records = core._primary_prompt_records(cfg, repo)
         primary_paths = list(core._primary_paths(repo, cfg, records=primary_records))
         primary_ok = len(primary_records) == 3_346 and bool(primary_paths)
-        for family in FAMILIES:
+        for family in families:
             paths = core._source_residual_paths(
                 "primary", repo, family=family, fmt="repetition", config=cfg,
                 primary_records=primary_records,
@@ -223,7 +259,8 @@ def preflight(cfg: Mapping[str, Any], *, repo: Path = REPO) -> tuple[str, bool]:
     except (OSError, KeyError, ValueError, TypeError):
         primary_ok = False
     rows.append(("P-L primary residuals", "repetition + translation", "PASS" if primary_ok else "FAIL"))
-    output_clear = all(not (repo / path).exists() for path in OUTPUTS)
+    output_root = _reports_root(repo)
+    output_clear = all(not (output_root / Path(path).name).exists() for path in OUTPUTS)
     rows.append(("R2 output paths", "no overwrite", "PASS" if output_clear else "FAIL"))
 
     headers = ("CHECK", "SCOPE", "STATUS")
@@ -243,18 +280,21 @@ def _direction_tables(
     cfg: Mapping[str, Any], *, repo: Path, family: str, pooling: str
 ) -> tuple[pd.DataFrame, pd.DataFrame]:
     """Compute layerwise direction cosines and validate-row classification counts."""
-    pd_root = repo / str(cfg["pd"]["results_dir"])
+    pd_root = _pd_root(cfg, repo, family)
     rows: list[dict[str, Any]] = []
     classification_rows: list[dict[str, Any]] = []
-    gate = pd.read_csv(repo / "reports/E5_gate.csv")
+    gate = pd.read_csv(_reports_root(repo) / "E5_gate.csv")
     for fmt in FORMATS:
-        matched_path = pd_root / f"family={family}__format={fmt}__pass=pd__source=matched.parquet"
+        matched_path = input_unit_path(
+            pd_root, cfg, family,
+            f"family={{family}}__format={fmt}__pass=pd__source=matched.parquet",
+        )
         matched_index = _read_index(matched_path, ["row", "lang", "split"])
         matched = np.load(matched_path.with_suffix(".resid.npy"), mmap_mode="r", allow_pickle=False)
-        flores_path = pd_root / f"family={family}__pass=pd__source=flores.parquet"
+        flores_path = input_unit_path(pd_root, cfg, family, "family={family}__pass=pd__source=flores.parquet")
         flores_index = _read_index(flores_path, ["row", "lang", "split"])
         flores = np.load(
-            pd_root / f"family={family}__pass=pd__source=flores.{pooling}.npy",
+            input_unit_path(pd_root, cfg, family, f"family={{family}}__pass=pd__source=flores.{pooling}.npy"),
             mmap_mode="r", allow_pickle=False,
         )
         fit_mask = matched_index["split"].astype(str).eq("fit").to_numpy()
@@ -307,15 +347,26 @@ def analyze(cfg: Mapping[str, Any], *, repo: Path = REPO) -> None:
     table, okay = preflight(cfg, repo=repo)
     if not okay:
         raise RuntimeError("R2 inputs are incomplete; refusing analysis")
-    existing = [repo / path for path in OUTPUTS if (repo / path).exists()]
-    if existing:
+    report_root = _reports_root(repo)
+    existing = [report_root / Path(path).name for path in OUTPUTS if (report_root / Path(path).name).exists()]
+    if existing and _ACTIVE_SCOPE is None:
         raise FileExistsError("refusing to replace existing R2 outputs: " + ", ".join(map(str, existing)))
     directions: list[pd.DataFrame] = []
     classifications: list[pd.DataFrame] = []
     alignment: list[pd.DataFrame] = []
     main_ids, _cognate_ids = core._primary_scope_ids(repo, cfg)
-    model_specs = {family: spec for family, spec in core.study_models(dict(cfg)).items()}
-    for family in FAMILIES:
+    if _ACTIVE_SCOPE is not None and _ACTIVE_SCOPE.group and _ACTIVE_SCOPE.scale:
+        model_specs = {label: cfg["scale"]["models"][label] for label in cfg["_analysis_labels"]}
+    elif _ACTIVE_SCOPE is not None and _ACTIVE_SCOPE.scale:
+        model_specs = {_ACTIVE_SCOPE.label: cfg["scale"]["models"][_ACTIVE_SCOPE.label]}
+    else:
+        model_specs = {family: spec for family, spec in core.study_models(dict(cfg)).items() if family in cfg["pd"]["families"]}
+    selected_families = (
+        [str(value) for value in cfg["pd"]["families"]]
+        if _ACTIVE_SCOPE is not None
+        else list(FAMILIES)
+    )
+    for family in selected_families:
         for pooling in POOLINGS:
             vector_frame, classification_frame = _direction_tables(
                 cfg, repo=repo, family=family, pooling=pooling
@@ -323,18 +374,33 @@ def analyze(cfg: Mapping[str, Any], *, repo: Path = REPO) -> None:
             directions.append(vector_frame)
             classifications.append(classification_frame)
             model_id = str(model_specs[family]["hf_id"])
-            la_long, la_summary = core._compute_la_source(
-                "primary",
-                config=cfg,
+            rng_model = (
+                str(cfg["scale"]["models"][family]["family"])
+                if family in cfg.get("scale", {}).get("models", {})
+                else _rng_model(model_id)
+            )
+            model_cfg = dict(cfg)
+            model_cfg["pd"] = dict(cfg["pd"])
+            model_cfg["pl"] = dict(cfg["pl"])
+            model_cfg["pd"]["results_dir"] = str(_pd_root(cfg, repo, family))
+            if family in cfg.get("scale", {}).get("models", {}):
+                model_cfg["pl"]["results_dir"] = str(
+                    repo / scale_paths(dict(cfg), family)["results"] / "pl"
+                )
+            la_long, la_summary = _compute_la_in_scope(
+                core,
+                _ACTIVE_SCOPE,
+                source="primary",
+                config=model_cfg,
                 repo=repo,
                 main_ids=main_ids,
                 family_filter=family,
                 direction_source="flores",
                 pooling=pooling,
-                bootstrap_key_template=f"bootstrap|r2|{model_id}|{{format}}|{pooling}",
+                bootstrap_key_template=f"bootstrap|r2|{rng_model}|{{format}}|{pooling}",
                 formats_override=FORMATS,
             )
-            baseline = pd.read_csv(repo / "reports/E2-E5_e5.csv")
+            baseline = pd.read_csv(report_root / "E2-E5_e5.csv")
             for fmt in FORMATS:
                 selected = la_summary.loc[
                     la_summary["format"].astype(str).eq(fmt)
@@ -351,7 +417,7 @@ def analyze(cfg: Mapping[str, Any], *, repo: Path = REPO) -> None:
                     raise AssertionError(f"Expected one primary and R2 max_LA_en row for {family}/{fmt}")
                 current = selected.iloc[0]
                 original = primary.iloc[0]
-                gate_rows = pd.read_csv(repo / "reports/E5_gate.csv")
+                gate_rows = pd.read_csv(report_root / "E5_gate.csv")
                 failed = gate_rows.loc[
                     gate_rows["family"].astype(str).eq(family)
                     & gate_rows["fit_format"].astype(str).eq(fmt)
@@ -367,7 +433,7 @@ def analyze(cfg: Mapping[str, Any], *, repo: Path = REPO) -> None:
                     "primary_ci_low": original.get("ci_low"),
                     "primary_ci_high": original.get("ci_high"),
                     "primary_A6_gate_failed_layers": ",".join(map(str, failed)),
-                    "bootstrap_key": r2_bootstrap_key(model_id, fmt, pooling),
+                    "bootstrap_key": r2_bootstrap_key(rng_model, fmt, pooling),
                 }]))
 
     output_frames = (
@@ -375,7 +441,7 @@ def analyze(cfg: Mapping[str, Any], *, repo: Path = REPO) -> None:
         pd.concat(classifications, ignore_index=True),
         pd.concat(alignment, ignore_index=True),
     )
-    for path, frame in zip((repo / value for value in OUTPUTS[1:]), output_frames, strict=True):
+    for path, frame in zip((report_root / Path(value).name for value in OUTPUTS[1:]), output_frames, strict=True):
         temporary = path.with_suffix(path.suffix + ".tmp")
         frame.to_csv(temporary, index=False)
         temporary.replace(path)
@@ -394,7 +460,7 @@ def analyze(cfg: Mapping[str, Any], *, repo: Path = REPO) -> None:
     report.extend([
         "", "Outputs: reports/R2_directions.csv, reports/R2_classification.csv, and reports/R2_alignment.csv.", "",
     ])
-    report_path = repo / OUTPUTS[0]
+    report_path = report_root / Path(OUTPUTS[0]).name
     temporary = report_path.with_suffix(".md.tmp")
     temporary.write_text("\n".join(report), encoding="utf-8")
     temporary.replace(report_path)
@@ -406,8 +472,17 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", default="configs/experiments.yaml")
     parser.add_argument("--preflight-only", action="store_true")
+    parser.add_argument("--model", help="one original family or registered scale model label")
+    parser.add_argument("--tier", choices=("large", "small"), help="registered scale tier")
+    parser.add_argument("--equiv", action="store_true", help="write an original-family equivalence run under the isolated _equiv root")
     args = parser.parse_args(argv)
     cfg = load_config(REPO / args.config)
+    global _ACTIVE_SCOPE
+    try:
+        scopes = apply_analysis_selection(cfg, args.model, repo=REPO, equiv=args.equiv, tier=args.tier)
+    except ValueError as exc:
+        parser.error(str(exc))
+    _ACTIVE_SCOPE = scopes[0] if args.model is not None or args.tier is not None else None
     table, okay = preflight(cfg)
     print(table)
     if args.preflight_only:

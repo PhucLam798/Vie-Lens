@@ -28,10 +28,11 @@ import torch
 
 from vilens import io, locks, models, passes, prompts
 from vilens.cli import StageTimer, base_parser, setup_logging
-from vilens.config import load_config, study_models
+from vilens.config import load_config
 from vilens.data import load_prompt_file, prompt_file_paths
 from vilens.preflight import format_checks, preflight_ok, run_preflight
 from vilens.provenance import RunGit, build as build_provenance, capture_run_git
+from vilens.forward_scope import configure_forward_scope
 
 
 def _utc_now() -> str:
@@ -182,7 +183,7 @@ def _plan_unit(
     run_git: RunGit,
 ) -> dict[str, Any]:
     """Check one result unit's provenance and auxiliary files before loading weights."""
-    spec_data = study_models(dict(cfg))[family]
+    spec_data = models.model_entry(dict(cfg), family)
     key = _unit_key(family, source, format_name)
     batch_size = int(cfg["inference"]["batch_size"][family])
     provenance = build_provenance(
@@ -190,8 +191,8 @@ def _plan_unit(
         repo_root=REPO,
         unit_key=key,
         entrypoint=Path(__file__),
-        model_id=str(spec_data["hf_id"]),
-        model_revision=str(spec_data["revision"]),
+        model_id=str(spec_data.hf_id),
+        model_revision=str(spec_data.revision),
         dtype="torch.bfloat16",
         batch_size=batch_size,
         expected_row_count=len(records),
@@ -337,6 +338,7 @@ def _main(args: argparse.Namespace) -> int:
     if not cfg_path.is_absolute():
         cfg_path = REPO / cfg_path
     cfg = load_config(cfg_path)
+    cfg, _ = configure_forward_scope(cfg, args.model, equiv_fwd=args.equiv_fwd, repo=REPO)
     # Capture once before any preflight or model work (OPS-11).
     run_git = capture_run_git(REPO, cfg)
     logger = setup_logging("pd_directions", REPO / "logs")
@@ -380,7 +382,6 @@ def _main(args: argparse.Namespace) -> int:
         return 0
 
     results_dir = REPO / cfg["pd"]["results_dir"]
-    selected = study_models(cfg)
     batch_sizes = cfg["inference"]["batch_size"]
     plans: dict[str, list[dict[str, Any]]] = {}
     for family in cfg["pd"]["families"]:
@@ -513,6 +514,8 @@ def pd_read_max_tokens(results_dir: Path, unit_key: Mapping[str, str | int]) -> 
 def main(argv: Sequence[str] | None = None) -> int:
     """Parse the shared job CLI and run P-D."""
     parser: argparse.ArgumentParser = base_parser("P-D matched directions and FLORES residual capture")
+    parser.add_argument("--model", help="one original family or registered scale model label")
+    parser.add_argument("--equiv-fwd", action="store_true", help="isolate original forward replication outputs")
     args = parser.parse_args(argv)
     try:
         return _main(args)

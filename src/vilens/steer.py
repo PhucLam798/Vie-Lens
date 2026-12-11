@@ -166,6 +166,7 @@ def greedy_generate_batch(
     """Generate greedily with left padding, optional layer hook, and registered text stops."""
     import torch
     from .passes import _truncate_generation
+    from .tokenize import assert_token_ids_in_head
 
     if not prompts:
         return []
@@ -175,6 +176,11 @@ def greedy_generate_batch(
         [int(value) for value in tokenizer(str(prompt), add_special_tokens=True)["input_ids"]]
         for prompt in prompts
     ]
+    vocab_head = int(getattr(loaded, "vocab_size", getattr(loaded.model, "vocab_size", 300)))
+    assert_token_ids_in_head(
+        [token_id for sequence in encoded for token_id in sequence],
+        vocab_head, "E8/C generation prompts",
+    )
     if any(not sequence for sequence in encoded):
         raise ValueError("a prompt encoded to no tokens")
     ids, attention_mask, position_ids = _left_pad(encoded, _pad_id(tokenizer), device)
@@ -202,6 +208,7 @@ def greedy_generate_batch(
         for step in range(int(max_new_tokens)):
             next_ids = next_logits.argmax(dim=-1)
             next_values = next_ids.detach().cpu().tolist()
+            assert_token_ids_in_head(next_values, vocab_head, "E8/C generated tokens")
             for row, token_id in enumerate(next_values):
                 if finished[row]:
                     continue
@@ -267,7 +274,10 @@ def delta_first_batch(
         target_data = []
         for language in ("en", "vi"):
             target = target_string(concept, language, "released")
-            encoding = encode_joint(tokenizer, str(prompt["prompt"]), target, strict=True)
+            encoding = encode_joint(
+                tokenizer, str(prompt["prompt"]), target, strict=True,
+                vocab_head=int(loaded.vocab_size), context=f"E8 {family}/{format}/{concept_id}/{language}",
+            )
             content_index = next(
                 (index for index, token_id in enumerate(encoding.target_ids) if classifier.is_content(token_id)),
                 None,

@@ -20,6 +20,7 @@ DATASTORE = "/datastore/luannt"
 SHARED_MODELS = "/datastore/shared/models"
 REPO_ROOT = "/datastore/luannt/Vie-Lens"
 _HEAVY_IMPORTS = ("torch", "transformers", "tokenizers", "datasets", "matplotlib")
+_PASSED_IN_PROCESS = False
 
 
 class EnvGuardError(RuntimeError):
@@ -89,7 +90,15 @@ def set_offline(environ: MutableMapping[str, str] | None = None) -> None:
 
 
 def guard(offline: bool) -> None:
-    """Check imports and paths, configure runtime dirs, and optionally force offline mode."""
+    """Run the process guard once, before heavy imports.
+
+    Stage modules may be imported by an already-guarded pipeline entrypoint. In
+    that case a repeat call is a no-op; a first call after a heavy import still
+    fails as before.
+    """
+    global _PASSED_IN_PROCESS
+    if _PASSED_IN_PROCESS:
+        return
     try:
         check_no_heavy_imports()
         check_environment()
@@ -99,3 +108,4 @@ def guard(offline: bool) -> None:
     except EnvGuardError as exc:
         print(f"Environment guard failed: {exc}", file=sys.stderr)
         raise SystemExit(2) from exc
+    _PASSED_IN_PROCESS = True

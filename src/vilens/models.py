@@ -20,15 +20,21 @@ class SnapshotError(RuntimeError):
 class ModelSpec:
     """Immutable identity of one candidate checkpoint."""
 
-    set_name: Literal["registered", "base"]
+    set_name: Literal["registered", "base", "scale"]
     family: Literal["gemma", "qwen", "llama"]
     hf_id: str
     revision: str
+    cache_dir: str | None = None
+    model_label: str | None = None
+    model_class: str | None = None
+    module_paths: dict[str, str] | None = None
+    final_norm_path: str | None = None
+    embed_tokens_path: str | None = None
 
     @property
     def label(self) -> str:
         """Return the stable set/family label."""
-        return f"{self.set_name}/{self.family}"
+        return self.model_label or f"{self.set_name}/{self.family}"
 
 
 @dataclass
@@ -49,25 +55,58 @@ class LoadedModel:
     vocab_size: int
     softcap: float | None
     module_paths: dict[str, str]
+    model_label: str | None = None
+    cache_dir: str | None = None
+    tied: bool | None = None
     lens_position_chunk: int = 256
 
 
-def wrap_model(model: Any, tokenizer: Any, family: str, cfg: dict[str, Any]) -> LoadedModel:
+def _weights_share_storage(model: Any) -> bool:
+    """Return whether input embeddings and the output head share the same weight view."""
+    input_embeddings = model.get_input_embeddings()
+    output_embeddings = model.get_output_embeddings()
+    if input_embeddings is None or output_embeddings is None:
+        return False
+    input_weight = input_embeddings.weight
+    output_weight = output_embeddings.weight
+    if input_weight is output_weight:
+        return True
+    if input_weight.device != output_weight.device or input_weight.dtype != output_weight.dtype:
+        return False
+    input_storage = input_weight.untyped_storage()
+    output_storage = output_weight.untyped_storage()
+    return (
+        input_storage.data_ptr() == output_storage.data_ptr()
+        and input_weight.storage_offset() == output_weight.storage_offset()
+        and input_weight.shape == output_weight.shape
+        and input_weight.stride() == output_weight.stride()
+    )
+
+
+def wrap_model(
+    model: Any,
+    tokenizer: Any,
+    family: str,
+    cfg: dict[str, Any],
+    *,
+    spec: ModelSpec | None = None,
+    tied_status: bool | None = None,
+) -> LoadedModel:
     """Resolve the configured decoder modules and freeze a model for inference."""
     inference = cfg["inference"]
     architectures = inference["architectures"]
     if family not in architectures:
         raise ValueError(f"Unknown model family: {family}")
-    expected_name = architectures[family]
+    expected_name = spec.model_class if spec is not None and spec.model_class else architectures[family]
     if type(model).__name__ != expected_name:
         raise ValueError(
             f"Model architecture mismatch for {family}: expected {expected_name}, "
             f"got {type(model).__name__}"
         )
-    module_paths = dict(inference["module_paths"][family])
+    module_paths = dict(spec.module_paths if spec is not None and spec.module_paths else inference["module_paths"][family])
     decoder = attrgetter(module_paths["decoder"])(model)
-    final_norm = decoder.norm
-    embed_tokens = decoder.embed_tokens
+    final_norm = attrgetter(spec.final_norm_path)(model) if spec is not None and spec.final_norm_path else decoder.norm
+    embed_tokens = attrgetter(spec.embed_tokens_path)(model) if spec is not None and spec.embed_tokens_path else decoder.embed_tokens
     lm_head = attrgetter(module_paths["lm_head"])(model)
     layers = list(decoder.layers)
     text_config = model.config.get_text_config()
@@ -91,9 +130,12 @@ def wrap_model(model: Any, tokenizer: Any, family: str, cfg: dict[str, Any]) -> 
         lm_head=lm_head,
         n_layers=len(layers),
         d_model=int(text_config.hidden_size),
-        vocab_size=int(text_config.vocab_size),
+        vocab_size=int(getattr(lm_head, "out_features", getattr(lm_head, "weight").shape[0])),
         softcap=None if softcap_value is None else float(softcap_value),
         module_paths=module_paths,
+        model_label=spec.label if spec is not None else family,
+        cache_dir=spec.cache_dir if spec is not None else cfg["paths"]["model_cache"],
+        tied=_weights_share_storage(model) if tied_status is None else tied_status,
         lens_position_chunk=int(inference["lens_position_chunk"]),
     )
 
@@ -103,22 +145,28 @@ def _load_from_spec(
     cfg: dict[str, Any],
     *,
     device: Any,
+    cache_dir: str | Path | None = None,
     dtype_override: Any | None = None,
 ) -> LoadedModel:
     """Load one pinned local model in bf16 or an explicitly requested dtype."""
     import torch
     import transformers
 
-    cache_dir = Path(cfg["paths"]["model_cache"])
-    snapshot = resolve_snapshot(spec, cache_dir)
-    problems = snapshot_problems(snapshot)
+    from . import locks
+
+    resolved_cache = cache_dir or spec.cache_dir
+    if spec.set_name == "scale" and resolved_cache is None:
+        raise SnapshotError(f"Scale model {spec.label} has no registered cache_dir")
+    resolved_cache = Path(resolved_cache or cfg["paths"]["model_cache"])
+    snapshot = resolve_snapshot(spec, resolved_cache)
+    problems = snapshot_problems(snapshot, cache_dir=resolved_cache)
     if problems:
         raise SnapshotError(
             f"Incomplete snapshot for {spec.hf_id}@{spec.revision}: " + "; ".join(problems)
         )
-    hf_config = load_hf_config(spec, cache_dir)
+    hf_config = load_hf_config(spec, resolved_cache)
     architectures = getattr(hf_config, "architectures", None)
-    expected_architecture = cfg["inference"]["architectures"][spec.family]
+    expected_architecture = spec.model_class or cfg["inference"]["architectures"][spec.family]
     if not architectures:
         raise SnapshotError(f"Config for {spec.hf_id}@{spec.revision} has no architecture declaration")
     architecture = architectures[0]
@@ -129,15 +177,29 @@ def _load_from_spec(
             f"config declares {architecture!r}, expected {expected_architecture!r}"
         )
     model_dtype = torch.bfloat16 if dtype_override is None else dtype_override
+    if spec.set_name == "scale" and not locks.scale_weights_allowed(cfg):
+        raise SnapshotError(
+            f"Scale weight loading is locked: tag {cfg['scale']['registration_tag']} must be an ancestor of HEAD "
+            "and its registered file hash must match"
+        )
     model = model_class.from_pretrained(
         spec.hf_id,
         revision=spec.revision,
-        cache_dir=str(cache_dir),
+        cache_dir=str(resolved_cache),
         local_files_only=True,
         dtype=model_dtype,
         attn_implementation=cfg["inference"]["attn_implementation"],
-    ).to(device)
-    loaded = wrap_model(model, load_tokenizer(spec, cache_dir), spec.family, cfg)
+    )
+    tied_status = _weights_share_storage(model)
+    model = model.to(device)
+    loaded = wrap_model(
+        model,
+        load_tokenizer(spec, resolved_cache),
+        spec.family,
+        cfg,
+        spec=spec,
+        tied_status=tied_status,
+    )
     loaded.spec = spec
     return loaded
 
@@ -150,17 +212,23 @@ def load(
     dtype_override: Any | None = None,
 ) -> LoadedModel:
     """Load the selected study checkpoint, with bf16 default and optional explicit dtype."""
-    from .config import study_models
-
-    selected = cfg["models"]["study_set"]
-    selected_models = study_models(cfg)
-    if family not in selected_models:
-        raise ValueError(f"Unknown model family: {family}")
-    entry = selected_models[family]
-    spec = ModelSpec(selected, family, entry["hf_id"], entry["revision"])
-    loaded = _load_from_spec(spec, cfg, device=device, dtype_override=dtype_override)
-    expected_dims = cfg["reference_facts"]["x0c"]["model_dims"][family]
-    actual_dims = list(text_dims(loaded.model.config))
+    spec = model_entry(cfg, family)
+    loaded = _load_from_spec(
+        spec, cfg, device=device, cache_dir=spec.cache_dir, dtype_override=dtype_override
+    )
+    if spec.set_name == "scale":
+        registered = cfg["scale"]["models"][spec.label]
+        expected_dims = [registered["n_layers"], registered["d_model"], registered["vocab_head"]]
+        actual_dims = [loaded.n_layers, loaded.d_model, loaded.vocab_size]
+        tied_expected = registered["tied"]
+        if loaded.tied is not tied_expected:
+            raise SnapshotError(
+                f"Embedding tie status for {spec.hf_id}@{spec.revision} is {loaded.tied}; "
+                f"registration requires {tied_expected}"
+            )
+    else:
+        expected_dims = cfg["reference_facts"]["x0c"]["model_dims"][family]
+        actual_dims = list(text_dims(loaded.model.config))
     if actual_dims != list(expected_dims):
         raise SnapshotError(
             f"Text dimensions for {spec.hf_id}@{spec.revision} are {actual_dims}; "
@@ -175,6 +243,32 @@ def load(
         device,
     )
     return loaded
+
+
+def model_entry(cfg: dict[str, Any], label: str) -> ModelSpec:
+    """Resolve an original family or registered scale model to one pinned cache-aware spec."""
+    from .config import study_models
+
+    active_label = cfg.get("_active_model_label")
+    if active_label in cfg.get("scale", {}).get("models", {}):
+        active = cfg["scale"]["models"][active_label]
+        if label == active["family"]:
+            label = str(active_label)
+    if label in cfg.get("scale", {}).get("models", {}):
+        entry = cfg["scale"]["models"][label]
+        return ModelSpec(
+            "scale", entry["family"], entry["hf_id"], entry["revision"], entry["cache_dir"], label,
+            entry["model_class"], dict(entry["module_paths"]), entry["final_norm_path"], entry["embed_tokens_path"],
+        )
+    selected_models = study_models(cfg)
+    if label not in selected_models:
+        raise ValueError(f"Unknown model label or family: {label}")
+    entry = selected_models[label]
+    selected = cfg["models"]["study_set"]
+    return ModelSpec(
+        selected, label, entry["hf_id"], entry["revision"], cfg["paths"]["model_cache"], label,
+        cfg["inference"]["architectures"][label], dict(cfg["inference"]["module_paths"][label]),
+    )
 
 
 def candidate_specs(cfg: dict[str, Any]) -> list[ModelSpec]:
@@ -208,10 +302,17 @@ def resolve_snapshot(spec: ModelSpec, cache_dir: str | Path) -> Path:
         ) from exc
 
 
-def snapshot_problems(snapshot_dir: str | Path) -> list[str]:
+def snapshot_problems(
+    snapshot_dir: str | Path, *, cache_dir: str | Path | None = None
+) -> list[str]:
     """Check snapshot files and safetensors headers without reading tensor data."""
     root = Path(snapshot_dir)
     problems: list[str] = []
+    if cache_dir is not None:
+        try:
+            root.resolve().relative_to(Path(cache_dir).resolve())
+        except (OSError, ValueError):
+            return [f"snapshot {root} is outside its registered cache {cache_dir}"]
     if not root.is_dir():
         return [f"snapshot directory is missing: {root}"]
 
@@ -392,7 +493,7 @@ def index_size_info(snapshot_dir: str | Path) -> dict[str, int | None] | None:
 def load_tokenizer(spec: ModelSpec, cache_dir: str | Path) -> Any:
     """Load a fast tokenizer for a complete pinned local snapshot."""
     snapshot = resolve_snapshot(spec, cache_dir)
-    problems = snapshot_problems(snapshot)
+    problems = snapshot_problems(snapshot, cache_dir=cache_dir)
     if problems:
         raise SnapshotError(
             f"Incomplete snapshot for {spec.hf_id}@{spec.revision} in cache {cache_dir}: "

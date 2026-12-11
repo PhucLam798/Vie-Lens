@@ -8,7 +8,6 @@ from pathlib import Path
 from typing import Any, Literal
 
 from . import locks, manifest, models
-from .config import study_models
 from .provenance import git_state
 
 CheckStatus = Literal["PASS", "FAIL", "SKIPPED", "BLOCKED"]
@@ -79,16 +78,12 @@ def run_preflight(
         checks.append(_check("snapshots", "BLOCKED", "D10 undecided: models.study_set is null"))
     else:
         try:
-            selected = study_models(cfg)
-            cache_dir = Path(cfg["paths"]["model_cache"])
             checked: list[str] = []
             for family in families:
-                entry = selected[family]
-                spec = models.ModelSpec(
-                    cfg["models"]["study_set"], family, entry["hf_id"], entry["revision"]
-                )
+                spec = models.model_entry(cfg, family)
+                cache_dir = Path(spec.cache_dir or cfg["paths"]["model_cache"])
                 snapshot = models.resolve_snapshot(spec, cache_dir)
-                problems = models.snapshot_problems(snapshot)
+                problems = models.snapshot_problems(snapshot, cache_dir=cache_dir)
                 if problems:
                     raise models.SnapshotError(
                         f"{spec.hf_id}@{spec.revision}: " + "; ".join(problems)
@@ -129,6 +124,12 @@ def run_preflight(
         checks.append(_check("git_clean", "FAIL", f"{type(exc).__name__}: {exc}"))
 
     lock_errors: list[str] = []
+    active_label = cfg.get("_active_model_label")
+    if active_label in cfg.get("scale", {}).get("models", {}):
+        if not locks.scale_weights_allowed(cfg):
+            lock_errors.append(
+                f"scale weight lock refused {active_label}: registration tag/hash is not valid"
+            )
     if records is not None:
         try:
             locks.ensure_model_access_allowed(cfg, records)
@@ -139,6 +140,11 @@ def run_preflight(
             locks.ensure_adjudication_committed(root)
         except Exception as exc:
             lock_errors.append(f"{type(exc).__name__}: {exc}")
+    if step in {"E8", "POSTHOC-ABC"} and active_label in cfg.get("scale", {}).get("models", {}):
+        if locks.scale_e8_allowed(cfg, str(active_label)):
+            checks.append(_check("scale_e8_lock", "PASS", "Checkpoint-H and S_eval are committed and clean"))
+        else:
+            checks.append(_check("scale_e8_lock", "SKIPPED", "NOT YET SATISFIED; no scale Checkpoint-H/S_eval outputs yet"))
     checks.append(
         _check(
             "integrity_locks",

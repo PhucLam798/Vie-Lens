@@ -4,13 +4,16 @@ from __future__ import annotations
 
 import copy
 
+import numpy as np
 import pytest
 import torch
 import torch.nn.functional as functional
 
 from vilens.hooks import record
-from vilens.lens import LensHead
+from vilens.lens import LensHead, teacher_forced, teacher_forced_pair
 from vilens.models import wrap_model
+from vilens.tokenize import JointEncoding
+from vilens.tuned_lens import make_translator
 
 
 def test_lens_precision_modes_and_fp32_logprob_error(tiny_bundle: dict[str, object]) -> None:
@@ -81,3 +84,29 @@ def test_chunked_logprobs_and_softcap(tiny_bundle: dict[str, object]) -> None:
     )
     expected = torch.tanh(projected / 7.0) * 7.0
     torch.testing.assert_close(capped_lens.logits(hidden), expected, rtol=0, atol=0)
+
+
+def test_bf16_teacher_forced_pair_residual_recording_preserves_raw_and_identity(
+    tiny_bundle: dict[str, object],
+) -> None:
+    """CPU BF16 residual recording converts safely without changing raw scores."""
+    model = copy.deepcopy(tiny_bundle["model"]).to(dtype=torch.bfloat16)
+    family = str(tiny_bundle["family"])
+    cfg = tiny_bundle["cfg"]
+    loaded = wrap_model(model, None, family, cfg)
+    model.eval()
+    lens = LensHead.from_loaded(loaded, "fp32")
+    encodings = [
+        JointEncoding((1, 5, 7), (1, 5, 7, 9, 11), True),
+        JointEncoding((2, 4), (2, 4, 6, 8), True),
+    ]
+    raw_without_r5_recording = teacher_forced(loaded, lens, encodings, pad_id=0)
+    zero_translators = [make_translator(loaded.d_model) for _ in range(loaded.n_layers - 1)]
+    paired = teacher_forced_pair(
+        loaded, lens, zero_translators, encodings, pad_id=0,
+    )
+    for expected, (raw, tuned) in zip(raw_without_r5_recording, paired, strict=True):
+        assert np.array_equal(raw.lens_logprobs, expected.lens_logprobs)
+        assert raw.residuals is not None
+        assert raw.residuals.dtype == np.float32
+        assert np.array_equal(raw.lens_logprobs, tuned.lens_logprobs)

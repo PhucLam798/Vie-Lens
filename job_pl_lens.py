@@ -47,6 +47,7 @@ from vilens.passes import (
 )
 from vilens.preflight import format_checks, preflight_ok, run_preflight
 from vilens.provenance import RunGit, capture_run_git
+from vilens.forward_scope import configure_forward_scope
 
 
 def _utc_now() -> str:
@@ -867,6 +868,21 @@ def _compare_e0_outputs(
     }
 
 
+def _e0_equivalence_for_label(
+    model_label: str | None,
+    scale_labels: Sequence[str],
+    compare_stored_e0: Any,
+) -> dict[str, Any]:
+    """Use the stored E0 gate for original labels; report it N/A for scale labels."""
+    if model_label is not None and model_label in scale_labels:
+        return {
+            "status": "NOT APPLICABLE",
+            "pass": True,
+            "reason": "no scale E0 pilot; E0 and P-L call the same implementation",
+        }
+    return compare_stored_e0()
+
+
 def _compare_rerun_unit(
     results_dir: Path,
     rerun_dir: Path,
@@ -1090,7 +1106,14 @@ def _run_trial(
                 del output
                 return measured
 
-            e0_equivalence = stage(f"e0_equivalence_{family}", run_e0_equivalence)
+            e0_equivalence = stage(
+                f"e0_equivalence_{family}",
+                lambda: _e0_equivalence_for_label(
+                    cfg.get("_active_model_label"),
+                    tuple(cfg.get("scale", {}).get("models", {})),
+                    run_e0_equivalence,
+                ),
+            )
             family_result["gate_results"]["e0_equivalence"] = e0_equivalence
             if not e0_equivalence["pass"]:
                 exit_code = 2
@@ -1360,8 +1383,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     """Preflight and run the trial, primary, or fixed R1 P-L capture path."""
     parser = base_parser("Run the directions-only P-L trial or primary P-L pass")
     parser.add_argument("--items", choices=("trial", "primary", "r1", "e9"), required=True)
+    parser.add_argument("--model", help="one original family or registered scale model label")
+    parser.add_argument("--equiv-fwd", action="store_true", help="isolate original forward replication outputs")
     args = parser.parse_args(argv)
     cfg = load_config(args.config)
+    cfg, _ = configure_forward_scope(cfg, args.model, equiv_fwd=args.equiv_fwd, repo=REPO)
     logger = setup_logging("job_pl_lens", cfg["paths"]["logs"])
     run_git = capture_run_git(REPO, cfg)
     results_name = (

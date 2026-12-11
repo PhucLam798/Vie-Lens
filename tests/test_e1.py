@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 import importlib.util
+import logging
 from pathlib import Path
 from typing import Any
 
@@ -153,3 +154,62 @@ def test_e1_early_block_ranges_and_check_table_counts(monkeypatch: pytest.Monkey
             cfg,
         )
         assert e1._expected_check_rows(cfg, family) == len(rows)
+
+
+def test_e1_main_runs_comma_separated_models_sequentially_and_keeps_failures(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A multi-label E1 invocation visits each requested label in order."""
+    module = _load_e1_script(monkeypatch)
+    visited: list[str] = []
+    result_dirs: list[str] = []
+    monkeypatch.setattr(module, "load_config", lambda _path: {"fixture": True})
+    monkeypatch.setattr(module, "setup_logging", lambda *_args: logging.getLogger("test-e1"))
+    monkeypatch.setenv("SLURM_JOB_ID", "123456")
+    monkeypatch.setattr(
+        module,
+        "configure_forward_scope",
+        lambda _cfg, label, **_kwargs: (
+            {
+                "_active_model_label": label,
+                "e1": {"results_dir": f"results/scale/{label}/e1"},
+            },
+            label,
+        ),
+    )
+    monkeypatch.setattr(module, "capture_run_git", lambda *_args: object())
+
+    def fake_run(cfg: dict[str, Any], _logger: Any, *, preflight_only: bool, run_git: Any) -> int:
+        assert preflight_only
+        assert run_git is not None
+        label = str(cfg["_active_model_label"])
+        visited.append(label)
+        result_dirs.append(str(cfg["e1"]["results_dir"]))
+        return 2 if label == "qwen8b" else 0
+
+    monkeypatch.setattr(module, "_run", fake_run)
+    result = module.main(
+        [
+            "--config",
+            "configs/experiments.yaml",
+            "--model",
+            "gemma12b,qwen8b,llama8b",
+            "--preflight-only",
+        ]
+    )
+    assert visited == ["gemma12b", "qwen8b", "llama8b"]
+    assert result_dirs == [
+        f"results/scale/{label}/e1/runs/123456"
+        for label in ("gemma12b", "qwen8b", "llama8b")
+    ]
+    assert result == 2
+
+
+def test_e1_job_output_isolation_rejects_non_numeric_job_id(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Job-specific result paths only accept the numeric Slurm job ID."""
+    module = _load_e1_script(monkeypatch)
+    cfg = {"e1": {"results_dir": "results/scale/gemma12b/e1"}}
+    with pytest.raises(ValueError, match="invalid Slurm job ID"):
+        module._isolate_e1_job_outputs(cfg, "not-a-job-id")

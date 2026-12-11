@@ -51,6 +51,110 @@ models:
     qwen:  {hf_id: Qwen/Qwen3-4B-Base, revision: 906bfd4b4dc7f14ee4320094d8b41684abff8539}
     llama: {hf_id: meta-llama/Llama-3.2-3B, revision: 13afe5124825b4f3751f836b40dafda64c1ed062}
 
+scale:
+  registration_tag: prereg-v1.5-scale
+  registration_file: docs/prereg/v1.5_scale_extension.md
+  registration_sha256: 1f2345cf236b68cd09fa23a4aabd21617ca86bfc759b01d81389da6ddecbb1a2
+  results_root: results/scale
+  reports_root: reports/scale
+  models:
+    gemma12b:
+      family: gemma
+      role: large
+      hf_id: google/gemma-3-12b-pt
+      revision: 295efb63d01a7017928f273a94ebb86105c9526f
+      cache_dir: /datastore/shared/models
+      model_class: Gemma3ForConditionalGeneration
+      decoder_path: model.language_model
+      n_layers: 48
+      d_model: 3840
+      vocab_head: 262208
+      tied: true
+      early_blocks: [1, 7]
+      final_norm_path: model.language_model.norm
+      embed_tokens_path: model.language_model.embed_tokens
+      module_paths: {decoder: model.language_model, lm_head: lm_head, attn_out: post_attention_layernorm, mlp_out: post_feedforward_layernorm}
+    qwen8b:
+      family: qwen
+      role: large
+      hf_id: Qwen/Qwen3-8B-Base
+      revision: 49e3418fbbbca6ecbdf9608b4d22e5a407081db4
+      cache_dir: /datastore/shared/models
+      model_class: Qwen3ForCausalLM
+      decoder_path: model
+      n_layers: 36
+      d_model: 4096
+      vocab_head: 151936
+      tied: false
+      early_blocks: [1, 5]
+      final_norm_path: model.norm
+      embed_tokens_path: model.embed_tokens
+      module_paths: {decoder: model, lm_head: lm_head, attn_out: self_attn, mlp_out: mlp}
+    llama8b:
+      family: llama
+      role: large
+      hf_id: meta-llama/Llama-3.1-8B
+      revision: d04e592bb4f6aa9cfee91e2e20afa771667e1d4b
+      cache_dir: /datastore/shared/models
+      model_class: LlamaForCausalLM
+      decoder_path: model
+      n_layers: 32
+      d_model: 4096
+      vocab_head: 128256
+      tied: false
+      early_blocks: [1, 4]
+      final_norm_path: model.norm
+      embed_tokens_path: model.embed_tokens
+      module_paths: {decoder: model, lm_head: lm_head, attn_out: self_attn, mlp_out: mlp}
+    gemma1b:
+      family: gemma
+      role: small
+      hf_id: google/gemma-3-1b-pt
+      revision: fcf18a2a879aab110ca39f8bffbccd5d49d8eb29
+      cache_dir: /datastore/luannt/shared/models
+      model_class: Gemma3ForCausalLM
+      decoder_path: model
+      n_layers: 26
+      d_model: 1152
+      vocab_head: 262144
+      tied: true
+      early_blocks: [1, 3]
+      final_norm_path: model.norm
+      embed_tokens_path: model.embed_tokens
+      module_paths: {decoder: model, lm_head: lm_head, attn_out: post_attention_layernorm, mlp_out: post_feedforward_layernorm}
+    qwen1p7b:
+      family: qwen
+      role: small
+      hf_id: Qwen/Qwen3-1.7B-Base
+      revision: ea980cb0a6c2ae4b936e82123acc929f1cec04c1
+      cache_dir: /datastore/luannt/shared/models
+      model_class: Qwen3ForCausalLM
+      decoder_path: model
+      n_layers: 28
+      d_model: 2048
+      vocab_head: 151936
+      tied: true
+      early_blocks: [1, 4]
+      final_norm_path: model.norm
+      embed_tokens_path: model.embed_tokens
+      module_paths: {decoder: model, lm_head: lm_head, attn_out: self_attn, mlp_out: mlp}
+    llama1b:
+      family: llama
+      role: small
+      hf_id: meta-llama/Llama-3.2-1B
+      revision: 4e20de362430cd3b72f300e6b0f18e50e7166e08
+      cache_dir: /datastore/luannt/shared/models
+      model_class: LlamaForCausalLM
+      decoder_path: model
+      n_layers: 16
+      d_model: 2048
+      vocab_head: 128256
+      tied: true
+      early_blocks: [1, 2]
+      final_norm_path: model.norm
+      embed_tokens_path: model.embed_tokens
+      module_paths: {decoder: model, lm_head: lm_head, attn_out: self_attn, mlp_out: mlp}
+
 text:
   surface_remove_chars: [" ", "-", "'"]
   surface_vi_replace: {ph: f}
@@ -242,6 +346,7 @@ steering:                              # E8 steering protocol (OPS-27)
   bootstrap_resamples: 1000
   bootstrap_key_template: "bootstrap|e8|{family}|{format}"
   random_key_template: "steer_random|{family}|{layer}"
+  rate_ci: {method: wilson, level: 0.95}
   results_dir: results/ps
   trial_results_dir: results/ps_trial
 
@@ -258,6 +363,7 @@ e6:                                     # E6 H3 exploratory analysis (OPS-28)
   reference_levels: {language: en, stratum: nonsino}
   spline_df: 5
   workers: 8
+
   bootstrap_chunk: 100
   max_projected_hours: 48
   fit_methods: [lbfgs, lbfgs_mom, lbfgs_cold, bfgs, powell]
@@ -458,3 +564,173 @@ reference_facts:                 # AGENTS.md rule 33: assert and report; never e
       llama: 0bcf6326b01997530d8b31edc58037a57075ebdb44d4345bb9124cc0f95d1e4d
     e0_sample_sha256: 6890af5750912f6fed12706fc49cb8bfd976bcb63444a7a3a5abd419c6a97d43   # lines "rank\tconcept_id\n", ranks 0..49
     e0_distractor_rows_per_family: 250          # 50 × 5
+
+r5:                                     # Tuned lens registered robustness check D8 (late)
+  title: "R5 tuned lens (registered check D8; run after OPS-47 reversal, after Checkpoint H)"
+  model:
+    name: llama
+    hf_id: meta-llama/Llama-3.2-3B
+    revision: 13afe5124825b4f3751f836b40dafda64c1ed062
+    dtype: bfloat16
+    n_layers: 28
+    cache_dir: /datastore/shared/models
+  corpus:
+    manifest: /datastore/luannt/cache/datasets/r5_corpus_manifest.json
+    committed_manifest: reports/r5/r5_corpus_manifest.json
+    selected_source: fallback
+    repo_id: wikimedia/wikipedia
+    revision: b04c8d1ceb2f5cd4588862100d08de323dccfbaa
+    root: /datastore/luannt/cache/datasets/wikimedia/wikipedia
+    languages: [vi, en, zh, fr, id]
+    configs: {vi: 20231101.vi, en: 20231101.en, zh: 20231101.zh, fr: 20231101.fr, id: 20231101.id}
+    text_column: text
+    normalization: NFC
+    minimum_characters: 200
+    cutoff_inclusive: true
+    heldout_tokens: 262144
+    train_tokens: 13107200
+    excluded_prompt_dir: data/external/viLens-concepts/prompts
+    flores_directions: data/external/directions_flores.jsonl
+    flores_parquet_dir: data/external/flores_plus
+  tokenizers:
+    llama: {hf_id: meta-llama/Llama-3.2-3B, revision: 13afe5124825b4f3751f836b40dafda64c1ed062}
+    qwen: {hf_id: Qwen/Qwen3-4B-Base, revision: 906bfd4b4dc7f14ee4320094d8b41684abff8539}
+    gemma: {hf_id: google/gemma-3-4b-pt, revision: cc012e0a6d0787b4adcc0fa2c4da74402494554d}
+  packing:
+    output_dir: /datastore/luannt/cache/datasets/r5_packed/llama
+    report_manifest: reports/r5/packed_manifest.json
+    sequence_length: 1024
+    array_dtype: uint32
+    expected_sequences: {heldout: 256, train: 12800}
+    count_bos_in_budget: true
+  lens:
+    hook: block_outputs
+    trained_layer_start: 1
+    trained_layer_end: 27
+    final_layer: identity
+    translator: residual_affine
+    translator_dtype: float32
+    init: zero
+    readout: frozen_final_rmsnorm_unembedding_fp32
+    model_dtype: bfloat16
+    loss: sum_layer_mean_KL_pN_to_q_non_bos
+    detach_final_distribution: true
+    backward: layerwise
+    position_chunk: 64
+  optimization:
+    seed: 20260925
+    steps: 250
+    default_tokens_per_step: 262144
+    fallback_tokens_per_step: 131072
+    throughput_trial_steps: 5
+    throughput_threshold_hours: 36
+    language_cycle: [vi, en, zh, fr, id]
+    language_cycle_index: global_sequence_index_mod_5
+    shuffle_stream: r5|shuffle
+    init_stream: r5|init
+    sampling: without_replacement
+    microbatch_order: consecutive_global_sequences
+    optimizer: sgd
+    lr: 1.0
+    momentum: 0.9
+    nesterov: true
+    weight_decay: 0.001
+    scheduler: linear_to_zero
+    warmup_steps: 0
+    max_grad_norm: 1.0
+    gradient_clip: per_translator
+    accumulation: microbatches_that_fit
+    microbatch_sequences: 1
+    checkpoint_every_steps: 10
+    checkpoint_dir: results/r5/llama/attempt2/ckpt
+    checkpoint_keep_latest: 2
+    resume_flag: --resume
+  fallback:
+    once_only: true
+    triggers: [nonfinite_loss, t1_failure]
+    optimizer: adam
+    lr: 0.001
+    betas: [0.9, 0.999]
+    weight_decay: 0.0
+    restart_from_scratch: true
+  training:
+    results_dir: results/r5/llama/attempt2
+    translators_template: results/r5/llama/attempt2/translators_{optimizer}.pt
+    provenance_template: results/r5/llama/attempt2/translators_{optimizer}.provenance.json
+    log: reports/r5/attempt2/R5_train_log.csv
+  attempt2:
+    requested_time: "72:00:00"
+    tokens_per_step: 131072
+    throughput_trial_skipped: true
+    prior_trial_projection_hours: 83.30222115616682
+    walltime_safety_seconds: 1200
+    projections:
+      seconds_per_step: 600
+      t1_seconds: 6480
+      scoring_seconds: 21600
+    reuse:
+      attempt1_checkpoint: results/r5/llama/ckpt/step_0250.pt
+      attempt1_checkpoint_sha256: 923459eb0c805022d8b6f55d108409c4abe9e0c3597a0855e351ce95238a009b
+      block1_checkpoint_dir: results/r5/llama/attempt2/ckpt/sgd_block1
+      reports_dir: reports/r5/attempt2_reuse
+      scoring_output_dir: results/r5/llama/attempt2/scoring_reuse
+      trials_for_projection: 3
+  gates:
+    c0:
+      report: reports/r5/attempt2/R5_pack.csv
+      expected_sequences: {heldout: 256, train: 12800}
+      require_document_disjointness: true
+      require_exclusion_report: true
+    t1:
+      report: reports/r5/attempt2/R5_T1_kl.csv
+      layers: [1, 27]
+      bootstrap_resamples: 1000
+      bootstrap_stream: r5|T1
+      confidence_level: 0.95
+      criterion: tuned_kl_strictly_below_raw_all_language_layers
+    r0:
+      report: reports/r5/attempt2/R5_R0_gate.csv
+      exact_max_abs_delta: 0.0001
+      ops19_max_abs_delta: 0.01
+      require_zero_translator_identity: true
+  scoring:
+    formats: [repetition, translation]
+    condition: diac
+    fewshot_set: 1
+    item_scopes: [main, m1_extension]
+    batch_size_from_pl: true
+    paired_same_forward: true
+    lenses: [raw, tuned]
+    output_dir: results/r5/llama/attempt2/scoring
+  analysis:
+    item_set: cf729
+    lenses: [raw, tuned]
+    formats: [repetition, translation]
+    aggregations: [s, s1, s_plus, sequence_sum]
+    bootstrap_resamples: 1000
+    stream_suffix: "|r5"
+    paired_same_concept_draws: true
+    posthoc_token_count: [B2_models_1_2, B3_matched]
+    outputs:
+      araw_gate: reports/r5/attempt2/R5_araw_gate.csv
+      rules: reports/r5/attempt2/R5_rules.csv
+      landmarks: reports/r5/attempt2/R5_landmarks.csv
+      curves: reports/r5/attempt2/R5_curves.csv
+      paired: reports/r5/attempt2/R5_paired.csv
+      reading: reports/r5/attempt2/R5_reading.csv
+      token_count_regression: reports/r5/attempt2/R5_tokencount_regression.csv
+      token_count_matched: reports/r5/attempt2/R5_tokencount_matched.csv
+      report: reports/r5/attempt2/R5_tuned_lens.md
+    smoke_output_dir: reports/r5/smoke
+  execution:
+    job1_entrypoint: job_r5_pipeline.py
+    job1_profile: normal
+    job1_time_limit: "72:00:00"
+    job1_stages: [pack_c0, trial_train_t1, score_r0]
+    packing_on_gpu_allocation: true
+    job2_entrypoint: job_r5_analyze.py
+    job2_profile: small
+    require_job1_all_gates_pass_before_job2: true
+    approval_before_each_submission: true
+    dependency_chains: false
+    pending_limit_hours: 2

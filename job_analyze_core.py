@@ -25,6 +25,7 @@ import time
 from typing import TypeAlias
 
 from vilens.config import load_config
+from vilens.scale_analysis import apply_analysis_selection, scoped_output_root
 from vilens.analysis.freeze import assert_frozen_analysis_tree
 
 STAGES = ("core", "competence", "c1", "checkpoint_h", "figures", "check_inputs")
@@ -92,7 +93,10 @@ def _build_work_items(stages: Sequence[str], families: Sequence[str]) -> list[Wo
     return items
 
 
-def _analysis_args(config: str, stage: str, family: str | None) -> list[str]:
+def _analysis_args(
+    config: str, stage: str, family: str | None, model: str | None = None,
+    equiv: bool = False, tier: str | None = None,
+) -> list[str]:
     """Build the exact single-stage arguments passed to analyze_core.main."""
     args = [
         "--config", config,
@@ -100,8 +104,14 @@ def _analysis_args(config: str, stage: str, family: str | None) -> list[str]:
         "--confirm-checkpoint-h",
         "--stages", stage,
     ]
-    if family is not None:
+    if family is not None and model is None:
         args.extend(("--family", family))
+    if tier is not None:
+        args.extend(("--tier", tier))
+    elif model is not None:
+        args.extend(("--model", model))
+    if equiv:
+        args.append("--equiv")
     return args
 
 
@@ -151,13 +161,24 @@ def _write_stage_sidecar(record: Mapping[str, object], *, repo: Path = REPO) -> 
     job_id = os.environ.get("SLURM_JOB_ID", f"pid-{os.getpid()}")
     family = str(record["family"]).replace("/", "_")
     stage = str(record["stage"]).replace("/", "_")
-    sidecar_dir = repo / "results/analysis/primary/provenance"
+    scoped_root = record.get("analysis_results_root")
+    sidecar_dir = (
+        Path(str(scoped_root)) / "analysis/primary/provenance"
+        if scoped_root
+        else repo / "results/analysis/primary/provenance"
+    )
     sidecar_dir.mkdir(parents=True, exist_ok=True)
     path = sidecar_dir / f"job={job_id}__family={family}__stage={stage}.provenance.json"
     temporary = path.with_name(path.name + ".tmp")
     temporary.write_text(json.dumps(dict(record), sort_keys=True, indent=2) + "\n", encoding="utf-8")
     temporary.replace(path)
     return path
+
+
+def _stage_results_root(selected_scopes) -> str | None:
+    """Return the selected tier/model root for stage-level provenance sidecars."""
+    results_root = selected_scopes[0].results_root
+    return str(results_root) if results_root is not None else None
 
 
 def _sample_peak_rss_bytes(pid: int) -> int:
@@ -178,6 +199,9 @@ def _run_stage(
     stage: str,
     *,
     analysis_provenance: Mapping[str, str],
+    model: str | None = None,
+    equiv: bool = False,
+    tier: str | None = None,
 ) -> int:
     """Run one analysis stage, enforce its time limit, and report peak RSS."""
     family_label = family or "all"
@@ -197,6 +221,13 @@ def _run_stage(
         "peak_rss_bytes": None,
         "thread_environment": {name: environment[name] for name in THREAD_CAPS},
     }
+    selected_scopes = apply_analysis_selection(
+        load_config(config), model, repo=REPO, equiv=equiv,
+        tier=tier if family is None else None,
+    )
+    analysis_results_root = _stage_results_root(selected_scopes)
+    if analysis_results_root is not None:
+        stage_record["analysis_results_root"] = analysis_results_root
     sidecar_path = _write_stage_sidecar(stage_record, repo=REPO)
     print(
         f"{started_at} INFO analyze_core family={family_label} stage={stage} "
@@ -213,7 +244,7 @@ def _run_stage(
         "-c",
         _CHILD_RUNNER,
         str(write_fd),
-        *_analysis_args(config, stage, family),
+        *_analysis_args(config, stage, family, model, equiv, tier if family is None else None),
     ]
     child: subprocess.Popen[bytes] | None = None
     sampled_peak = 0
@@ -284,12 +315,16 @@ def _preflight(
     *,
     gpu: bool,
     analysis_provenance: Mapping[str, str] | None = None,
+    model: str | None = None,
+    equiv: bool = False,
+    tier: str | None = None,
 ) -> int:
     """Run the shared job preflight without opening primary results or weights."""
     cfg = load_config(config)
-    families = tuple(str(value) for value in cfg["pd"]["families"])
-    if not families or any(family not in FAMILIES for family in families):
-        raise ValueError(f"Invalid primary analysis family list: {families!r}")
+    scopes = apply_analysis_selection(cfg, model, repo=REPO, equiv=equiv, tier=tier)
+    families = tuple(cfg["_analysis_labels"]) if tier is not None else tuple(scope.label for scope in scopes)
+    if not families:
+        raise ValueError(f"Invalid primary analysis model list: {families!r}")
     if not ANALYSIS_SCRIPT.is_file():
         raise FileNotFoundError(f"Missing analysis entrypoint: {ANALYSIS_SCRIPT}")
     provenance = dict(analysis_provenance or _analysis_provenance(REPO))
@@ -310,9 +345,30 @@ def _preflight(
         inputs=[str(cfg["paths"]["concepts_jsonl"])],
         families=list(families),
         records=None,
-        output_dirs=[REPO / "results/analysis/primary", REPO / "reports"],
+        output_dirs=[
+            scoped_output_root(cfg, "results", repo=REPO) / "analysis/primary",
+            scoped_output_root(cfg, "reports", repo=REPO),
+        ],
         entrypoint=Path(__file__),
     )
+    if tier is not None:
+        for label in families:
+            checks.extend(
+                run_preflight(
+                    cfg,
+                    repo_root=REPO,
+                    step="E2-E5",
+                    gpu=gpu,
+                    inputs=[],
+                    families=[label],
+                    records=None,
+                    output_dirs=[
+                        REPO / "results/scale" / label / "analysis/primary",
+                        REPO / "reports/scale" / label,
+                    ],
+                    entrypoint=Path(__file__),
+                )
+            )
     print(format_checks(checks), flush=True)
     print(
         "preflight summary: primary result files not opened; model weights not loaded",
@@ -329,6 +385,9 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--confirm-checkpoint-h", action="store_true")
     parser.add_argument("--stages", nargs="+", choices=STAGES)
     parser.add_argument("--preflight-only", action="store_true")
+    parser.add_argument("--model", help="one original family or registered scale model label")
+    parser.add_argument("--equiv", action="store_true", help="write an original-family equivalence run under the isolated _equiv root")
+    parser.add_argument("--tier", choices=("large", "small"), help="run the registered scale tier")
     return parser
 
 
@@ -338,7 +397,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     if args.preflight_only:
         try:
-            return _preflight(args.config, gpu=False)
+            return _preflight(args.config, gpu=False, model=args.model, equiv=args.equiv, tier=args.tier)
         except (FileNotFoundError, KeyError, RuntimeError, ValueError) as exc:
             parser.error(str(exc))
     if not args.confirm_checkpoint_h:
@@ -347,15 +406,26 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("a non-empty --stages list is required for analysis")
 
     cfg = load_config(args.config)
-    families = tuple(str(value) for value in cfg["pd"]["families"])
-    if not families or any(family not in FAMILIES for family in families):
-        parser.error(f"invalid primary analysis family list: {families!r}")
+    if args.tier is not None and (args.model is not None or args.equiv):
+        parser.error("--tier cannot be combined with --model or --equiv")
+    try:
+        scopes = apply_analysis_selection(
+            cfg, args.model, repo=REPO, equiv=args.equiv, tier=args.tier
+        )
+        families = tuple(cfg["_analysis_labels"]) if args.tier is not None else tuple(scope.label for scope in scopes)
+    except ValueError as exc:
+        parser.error(str(exc))
+    if not families:
+        parser.error(f"invalid primary analysis model list: {families!r}")
     _set_job_thread_caps()
     try:
         analysis_provenance = _analysis_provenance(REPO)
     except RuntimeError as exc:
         parser.error(str(exc))
-    preflight_status = _preflight(args.config, gpu=True, analysis_provenance=analysis_provenance)
+    preflight_status = _preflight(
+        args.config, gpu=True, analysis_provenance=analysis_provenance,
+        model=args.model, equiv=args.equiv, tier=args.tier,
+    )
     if preflight_status != 0:
         return preflight_status
     for family, stage in _build_work_items(args.stages, families):
@@ -364,6 +434,9 @@ def main(argv: list[str] | None = None) -> int:
             family,
             stage,
             analysis_provenance=analysis_provenance,
+            model=(family if args.tier is not None and family is not None else args.model),
+            equiv=args.equiv,
+            tier=args.tier if family is None else None,
         )
         if status != 0:
             return status

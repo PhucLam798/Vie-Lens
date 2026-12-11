@@ -9,7 +9,9 @@ from typing import Any
 import pytest
 
 from vilens import env_guard
+from vilens.config import load_config
 from vilens.passes import with_pl_shards
+from vilens.scale_analysis import apply_analysis_selection
 
 
 def _load_job(monkeypatch: pytest.MonkeyPatch) -> Any:
@@ -76,3 +78,32 @@ def test_e2_inputs_resolve_fails_when_a_pl_unit_file_is_missing(
     assert check.name == "e2_inputs_resolve"
     assert check.status == "FAIL"
     assert str(missing_file) in check.detail
+
+
+def test_e2_scale_primary_and_trial_roots_use_registered_label_scope(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    job = _load_job(monkeypatch)
+    cfg = load_config("configs/experiments.yaml")
+    apply_analysis_selection(cfg, "gemma1b", repo=tmp_path)
+    assert job.cfg_results_dir("primary", cfg) == str(tmp_path / "results/scale/gemma1b/pl")
+    assert job.cfg_results_dir("trial", cfg) == str(tmp_path / "results/scale/gemma1b/pl_trial")
+
+    original = load_config("configs/experiments.yaml")
+    apply_analysis_selection(original, "gemma", repo=tmp_path)
+    assert job.cfg_results_dir("primary", original) == "results/pl"
+    assert job.cfg_results_dir("trial", original) == "results/pl_trial2"
+
+
+def test_e2_tier_scope_resolves_each_scale_label_to_its_own_pl_root(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    job = _load_job(monkeypatch)
+    cfg = load_config("configs/experiments.yaml")
+    apply_analysis_selection(cfg, None, repo=tmp_path, tier="small")
+    assert job.cfg_results_dir("primary", cfg, "gemma1b") == str(
+        tmp_path / "results/scale/gemma1b/pl"
+    )
+    assert job.cfg_results_dir("trial", cfg, "qwen1p7b") == str(
+        tmp_path / "results/scale/qwen1p7b/pl_trial"
+    )

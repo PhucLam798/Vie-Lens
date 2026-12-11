@@ -40,7 +40,15 @@ from vilens.analysis.holm import holm_adjust, window_positive_test
 from vilens.analysis.landmarks import concept_layer, landmarks, probability_concept_layer
 from vilens.analysis.rise import concept_rise_curves, decision_rule_quantities, mean_rise_curves
 from vilens.analysis.scores import SCORE_KEYS, content_token_scores, matched_distractor_deltas
-from vilens.config import load_config, study_models
+from vilens.config import load_config, scale_paths, study_models
+from vilens.scale_analysis import (
+    AnalysisScope,
+    apply_analysis_selection,
+    current_scope,
+    input_family_key,
+    input_unit_path,
+    scoped_output_root,
+)
 from vilens.cognates import id_list_sha256
 from vilens.cli import StageTimer, setup_logging
 from vilens.data import load_prompt_file, prompt_file_paths
@@ -68,6 +76,57 @@ SENSITIVITY_VARIANTS = {("zh", "released"), ("vi", "nodiac"), ("ru", "released")
 TRIAL_FAMILIES = ("gemma", "qwen", "llama")
 TRIAL_FORMATS = ("repetition", "translation")
 _LOGGER = logging.getLogger("analyze_core")
+_ACTIVE_SCOPE: AnalysisScope | None = None
+_RNG_MODEL_BY_ID: dict[str, str] = {}
+
+
+def _report_path(repo: Path, relative: str | Path) -> Path:
+    """Resolve a report path under the active isolated root when selected."""
+    scope = _ACTIVE_SCOPE
+    if scope is not None and scope.reports_root is not None:
+        return scope.reports_root / relative
+    return repo / "reports" / relative
+
+
+def _results_path(repo: Path, relative: str | Path) -> Path:
+    """Resolve result paths under the selected isolated root when present."""
+    scope = _ACTIVE_SCOPE
+    if scope is not None and scope.results_root is not None:
+        return scope.results_root / relative
+    return repo / "results" / relative
+
+
+def _analysis_model_specs(cfg: Mapping[str, Any]) -> dict[str, Any]:
+    """Return original or scale model specs keyed by the active analysis label."""
+    scope = current_scope(cfg)
+    if scope is not None and scope.group and scope.scale:
+        return {label: cfg["scale"]["models"][label] for label in cfg["_analysis_labels"]}
+    if scope is not None and scope.group:
+        return study_models(dict(cfg))
+    if scope is not None and scope.scale:
+        return {scope.label: cfg["scale"]["models"][scope.label]}
+    specs = study_models(dict(cfg))
+    if scope is not None:
+        return {scope.label: specs[scope.label]}
+    return specs
+
+
+def _family_key(cfg: Mapping[str, Any], label: str) -> str:
+    """Return the family key used in source manifests and keyed RNG streams."""
+    return input_family_key(cfg, label)
+
+
+def _m1_eligibility_column(cfg: Mapping[str, Any], label: str) -> str:
+    """Resolve the frozen M1 eligibility field through the model's family key."""
+    return f"m1_eligible_{_family_key(cfg, label)}"
+
+
+def _rng_model_value(original_value: str) -> str:
+    """Use the registered family key only for scale labels, preserving old keys."""
+    scope = _ACTIVE_SCOPE
+    if scope is None or not scope.scale:
+        return original_value
+    return _RNG_MODEL_BY_ID.get(original_value, scope.rng_key)
 
 
 def refuse_primary_without_checkpoint_h(source: str, confirmed: bool) -> None:
@@ -118,13 +177,24 @@ def _synthetic_rows() -> pd.DataFrame:
     return pd.DataFrame.from_records(rows, columns=LONG_COLUMNS)
 
 
-def _trial_paths(repo: Path) -> Iterable[Path]:
+def _model_results_dir(repo: Path, cfg: Mapping[str, Any], label: str, step: str) -> Path:
+    """Resolve a model's registered scale result root or the unchanged original root."""
+    if label in cfg.get("scale", {}).get("models", {}):
+        return repo / scale_paths(dict(cfg), label)["results"] / step
+    key = "pl" if step in {"pl", "pl_trial"} else "pd"
+    configured = cfg[key]["trial"]["results_dir"] if step == "pl_trial" else cfg[key]["results_dir"]
+    return repo / str(configured)
+
+
+def _trial_paths(repo: Path, cfg: Mapping[str, Any], family: str | None = None) -> Iterable[Path]:
     """Yield only the P-L trial parquet paths for the frozen directions trial."""
-    for family in TRIAL_FAMILIES:
+    selected = [family] if family is not None else list(TRIAL_FAMILIES)
+    for family in selected:
+        input_family = input_family_key(cfg, family)
         for fmt in TRIAL_FORMATS:
-            yield repo / (
+            yield _model_results_dir(repo, cfg, family, "pl_trial") / (
                 "results/pl_trial2/condition=diac__family={family}__fewshot_set=none__"
-                "format={fmt}__pass=pl__shard=0.parquet".format(family=family, fmt=fmt)
+                "format={fmt}__pass=pl__shard=0.parquet".format(family=input_family, fmt=fmt)
             )
 
 
@@ -146,11 +216,12 @@ def _planned_primary_units(
     records: Iterable[Mapping[str, Any]],
     family: str,
     results_dir: Path,
+    cfg: Mapping[str, Any] | None = None,
 ) -> list[tuple[str, Path]]:
     """Resolve primary P-L parquet paths from its shared unit-key function."""
     units: dict[tuple[tuple[str, str], ...], tuple[str, Path]] = {}
     for record in records:
-        key = pl_unit_key(family, record)
+        key = pl_unit_key(input_family_key(cfg or {}, family), record)
         parquet_path, _sidecar = unit_paths(results_dir, key)
         signature = tuple((name, str(value)) for name, value in sorted(key.items()))
         units[signature] = (str(record["format"]), parquet_path)
@@ -167,11 +238,12 @@ def _primary_paths(
     """Yield only P-L units named by its primary prompt plan."""
     planned_records = list(records) if records is not None else _primary_prompt_records(cfg, repo)
     families = [family] if family is not None else [str(value) for value in cfg["pd"]["families"]]
-    results_dir = repo / str(cfg["pl"]["results_dir"])
     paths = [
         path
         for selected_family in families
-        for _fmt, path in _planned_primary_units(planned_records, selected_family, results_dir)
+        for _fmt, path in _planned_primary_units(
+            planned_records, selected_family, _model_results_dir(repo, cfg, selected_family, "pl"), cfg
+        )
     ]
     yield from sorted(paths)
 
@@ -185,9 +257,10 @@ def _load_input(
     """Read the requested analysis source, after the primary access guard."""
     if source == "synthetic":
         return _synthetic_rows()
-    paths = list(_trial_paths(repo) if source == "trial" else _primary_paths(repo, cfg, family=family))
+    paths = list(_trial_paths(repo, cfg, family) if source == "trial" else _primary_paths(repo, cfg, family=family))
     if family is not None:
-        paths = [path for path in paths if f"family={family}__" in path.name]
+        input_family = input_family_key(cfg, family)
+        paths = [path for path in paths if f"family={input_family}__" in path.name]
     if not paths:
         raise FileNotFoundError(f"No parquet inputs for source={source}, family={family}")
     missing = [str(path) for path in paths if not path.is_file()]
@@ -226,7 +299,7 @@ def _source_residual_paths(
 ) -> list[Path]:
     """Resolve residual-unit parquet paths for one guarded source/model/format."""
     if source == "trial":
-        candidates = list(_trial_paths(repo))
+        candidates = list(_trial_paths(repo, config, family))
     elif source == "primary":
         candidates = list(
             _primary_paths(repo, config, family=family, records=primary_records)
@@ -237,7 +310,7 @@ def _source_residual_paths(
         return []
     return [
         path for path in candidates
-        if f"family={family}__" in path.name and f"format={fmt}__" in path.name
+        if f"family={input_family_key(config, family)}__" in path.name and f"format={fmt}__" in path.name
     ]
 
 
@@ -246,13 +319,14 @@ def _check_primary_pl_inputs(
     family: str,
     results_dir: Path,
     *,
+    cfg: Mapping[str, Any] | None = None,
     main_ids: set[str],
     expected_unit_counts: Mapping[str, int] | None = None,
     expected_query_counts: Mapping[str, int] | None = None,
 ) -> list[dict[str, str]]:
     """Check planned P-L units and Vietnamese query-index rows without loading values."""
     planned_records = list(records)
-    planned = _planned_primary_units(planned_records, family, results_dir)
+    planned = _planned_primary_units(planned_records, family, results_dir, cfg)
     formats = ("repetition", "translation", "cloze")
     unit_counts = {fmt: sum(unit_fmt == fmt for unit_fmt, _path in planned) for fmt in formats}
     expected_queries = {
@@ -413,7 +487,7 @@ def _compute_la_source(
                     or str(record.get("m1_extension", "false")).lower() == "true"
                 )
             }
-    model_specs = study_models(dict(config))
+    model_specs = _analysis_model_specs(config)
     families = [str(value) for value in config["pd"]["families"]]
     if family_filter is not None:
         families = [family for family in families if family == family_filter]
@@ -433,9 +507,10 @@ def _compute_la_source(
         model_revision = str(model_spec["revision"])
         for fmt in formats:
             direction_format = "repetition" if fmt == "cloze" else fmt
-            pd_root = repo / str(config["pd"]["results_dir"])
-            pd_parquet = pd_root / (
-                f"family={family}__format={direction_format}__pass=pd__source=matched.parquet"
+            pd_root = _model_results_dir(repo, config, family, "pd")
+            pd_parquet = input_unit_path(
+                pd_root, config, family,
+                f"family={{family}}__format={direction_format}__pass=pd__source=matched.parquet",
             )
             pd_index = pq.read_table(pd_parquet, columns=["row", "lang", "split"]).to_pandas()
             expected_pd_rows = int(config["pd"]["expected_matched_records"]) // 2
@@ -469,7 +544,9 @@ def _compute_la_source(
             flores_fit_labels = np.array([], dtype=object)
             primary_gate_map: dict[int, bool] = {}
             if direction_source == "flores":
-                flores_parquet = pd_root / f"family={family}__pass=pd__source=flores.parquet"
+                flores_parquet = input_unit_path(
+                    pd_root, config, family, "family={family}__pass=pd__source=flores.parquet"
+                )
                 flores_index = pq.read_table(
                     flores_parquet, columns=["row", "lang", "split"]
                 ).to_pandas()
@@ -478,7 +555,9 @@ def _compute_la_source(
                     flores_index["row"].to_numpy(dtype=np.int64), np.arange(expected_flores)
                 ):
                     raise AssertionError(f"FLORES row coordinates are invalid for {family}")
-                flores_array_path = pd_root / f"family={family}__pass=pd__source=flores.{pooling}.npy"
+                flores_array_path = input_unit_path(
+                    pd_root, config, family, f"family={{family}}__pass=pd__source=flores.{pooling}.npy"
+                )
                 flores_resid = np.load(flores_array_path, mmap_mode="r", allow_pickle=False)
                 if (
                     flores_resid.ndim != 3
@@ -495,7 +574,7 @@ def _compute_la_source(
                     for language in class_order
                 ):
                     raise AssertionError(f"FLORES fit rows are not 798 per language for {family}")
-                gate_table = pd.read_csv(repo / "reports/E5_gate.csv")
+                gate_table = pd.read_csv(_report_path(repo, "E5_gate.csv"))
                 gate_rows = gate_table.loc[
                     gate_table["family"].astype(str).eq(family)
                     & gate_table["fit_format"].astype(str).eq(fmt)
@@ -609,7 +688,7 @@ def _compute_la_source(
                     valid_acts, valid_labels, center, directions
                 )
                 native = native_validation_cosines(valid_acts, valid_labels, center, directions)
-                random_key = random_template.format(family=family, format=fmt, layer=layer)
+                random_key = random_template.format(family=_family_key(config, family), format=fmt, layer=layer)
                 random_units = random_unit_directions(
                     hidden_width,
                     rng=stream(seed, random_key),
@@ -820,7 +899,7 @@ def _compute_la_source(
                 seed=seed,
                 key=bootstrap_key(
                     "main" if source != "r1" else f"r1_set{fewshot_set}",
-                    model_id,
+                    _rng_model_value(model_id),
                     fmt,
                     template=key_template,
                 ),
@@ -1074,7 +1153,8 @@ def _load_primary_generations(
     generations: list[dict[str, Any]] = []
     paths = list(_primary_paths(repo, cfg, family=family))
     if family is not None:
-        paths = [path for path in paths if f"family={family}__" in path.name]
+        input_family = input_family_key(cfg, family)
+        paths = [path for path in paths if f"family={input_family}__" in path.name]
     for parquet_path in paths:
         family_match = re.search(r"(?:^|__)family=([^_]+)(?:__|$)", parquet_path.name)
         if family_match is None:
@@ -1449,7 +1529,7 @@ def _bootstrap_core(
             seed=seed,
             key=bootstrap_key(
                 item_set,
-                model,
+                _rng_model_value(model),
                 fmt,
                 template=str(analysis_config["bootstrap_key_template"]),
             ),
@@ -1640,7 +1720,7 @@ def _bootstrap_readout_sensitivities(
             seed=seed,
             key=bootstrap_key(
                 item_set,
-                model,
+                _rng_model_value(model),
                 fmt,
                 template=str(analysis_config["bootstrap_key_template"]),
             ),
@@ -1679,7 +1759,17 @@ def _write_long_frame(frame: pd.DataFrame, path: Path, *, compression: str) -> N
 
 def _family_root(repo: Path, source: str, family: str | None) -> Path:
     """Return the isolated output directory for one source and model family."""
-    root = repo / "results/analysis" / source
+    if _ACTIVE_SCOPE is not None and _ACTIVE_SCOPE.group and _ACTIVE_SCOPE.scale:
+        if family is None:
+            raise ValueError("grouped scale input requires a registered scale label")
+        return repo / "results/scale" / family / "analysis" / source / f"family={family}"
+    if _ACTIVE_SCOPE is not None and _ACTIVE_SCOPE.group:
+        if family is None:
+            raise ValueError("grouped equivalence input requires an original family label")
+        return repo / "results/scale/_equiv" / family / "analysis" / source / f"family={family}"
+    root = scoped_output_root(
+        {"_analysis_scope": _ACTIVE_SCOPE}, "results", repo=repo
+    ) / "analysis" / source
     return root if family is None else root / f"family={family}"
 
 
@@ -2054,7 +2144,7 @@ def _c1_effect_rows(
         seed=int(cfg["seed"]),
         key=bootstrap_key(
             item_set,
-            model,
+            _rng_model_value(model),
             fmt,
             template=str(cfg["analysis"]["bootstrap_key_template"]),
         ),
@@ -2143,7 +2233,7 @@ def _run_c1_family(
         main_scope_ids, _cognate_scope_ids = _primary_scope_ids(repo, dict(cfg))
         for concept in _read_jsonl_rows(concepts_path):
             concept_id = str(concept["concept_id"])
-            is_eligible = str(concept.get(f"m1_eligible_{family}", "false")).lower() == "true"
+            is_eligible = str(concept.get(_m1_eligibility_column(cfg, family), "false")).lower() == "true"
             is_extension = str(concept.get("m1_extension", "false")).lower() == "true"
             if is_eligible:
                 eligible_all.add(concept_id)
@@ -2161,9 +2251,11 @@ def _run_c1_family(
         main_layers, m2_main = _landmark_tensor(
             m2_fmt, concept_ids=main_ids, languages=languages, value_column="value"
         )
-        m1_path = repo / "results/analysis/m1" / source / (
-            f"family={family}__format={fmt}__pass=m1__source={source}.parquet"
-        )
+        m1_path = (
+            repo / scale_paths(dict(cfg), family)["results"]
+            if family in cfg.get("scale", {}).get("models", {})
+            else scoped_output_root(cfg, "results", repo=repo)
+        ) / "analysis/m1" / source / f"family={family}__format={fmt}__pass=m1__source={source}.parquet"
         m1_rows = _filtered_parquet_rows(
             m1_path,
             columns=["model", "model_revision", "format", "concept_id", "target_lang", "target_variant", "role", "layer", "metric", "value"],
@@ -2250,7 +2342,7 @@ def _run_c1_family(
             resamples=int(cfg["analysis"]["bootstrap_resamples"]),
             seed=int(cfg["seed"]),
             key=bootstrap_key(
-                "main", model, fmt, template=str(cfg["analysis"]["bootstrap_key_template"])
+                "main", _rng_model_value(model), fmt, template=str(cfg["analysis"]["bootstrap_key_template"])
             ),
         )
         paired = paired_selection_draws(main_ids, m1_main_ids, selection_indices)
@@ -2702,22 +2794,23 @@ def _assert_checkpoint_reference_facts(
     m1_total_expected = {"gemma": 186, "qwen": 166, "llama": 162}
     m1_main_expected = {"gemma": 108, "qwen": 96, "llama": 96}
     m1_counts: dict[str, dict[str, int]] = {}
-    for family in ("gemma", "qwen", "llama"):
+    for family in [str(value) for value in cfg["pd"]["families"]]:
         eligible = {
             str(row["concept_id"])
             for row in concepts
-            if str(row.get(f"m1_eligible_{family}", "false")).lower() == "true"
+            if str(row.get(f"m1_eligible_{_family_key(cfg, family)}", "false")).lower() == "true"
         }
         total = len(eligible)
         main = len(eligible & main_ids)
         m1_counts[family] = {"total": total, "main": main}
-        if total != m1_total_expected[family] or main != m1_main_expected[family]:
+        family_name = _family_key(cfg, family)
+        if total != m1_total_expected[family_name] or main != m1_main_expected[family_name]:
             raise AssertionError(
                 f"M1 eligibility reference mismatch for {family}: total={total} main={main}"
             )
 
     generation_counts: dict[str, int] = {}
-    for family in ("gemma", "qwen", "llama"):
+    for family in [str(value) for value in cfg["pd"]["families"]]:
         count = 0
         paths = list(_primary_paths(repo, cfg, family=family))
         for parquet_path in paths:
@@ -2730,7 +2823,7 @@ def _assert_checkpoint_reference_facts(
         if count != 3_346:
             raise AssertionError(f"Generation reference mismatch for {family}: {count}, expected 3,346")
 
-    model_specs = study_models(dict(cfg))
+    model_specs = _analysis_model_specs(cfg)
     expected_queries = {"repetition": 1_535, "translation": 1_524, "cloze": 34}
     la_query_counts: dict[str, dict[str, int]] = {}
     for family, spec in model_specs.items():
@@ -2749,7 +2842,7 @@ def _assert_checkpoint_reference_facts(
                 )
             la_query_counts[family][fmt] = expected
 
-    gate_path = repo / "reports/E5_gate.csv"
+    gate_path = _report_path(repo, "E5_gate.csv")
     gate_reference = pd.read_csv(gate_path)
     gate_comparisons: dict[str, dict[str, list[int]]] = {}
     family_by_model = {str(spec["hf_id"]): family for family, spec in model_specs.items()}
@@ -2962,7 +3055,8 @@ def _whole_run_input_checks(cfg: Mapping[str, Any], repo: Path) -> list[dict[str
                     _check_primary_pl_inputs(
                         primary_records,
                         family,
-                        repo / str(cfg["pl"]["results_dir"]),
+                        _model_results_dir(repo, cfg, family, "pl"),
+                        cfg=cfg,
                         main_ids=main_ids,
                         expected_unit_counts=expected_unit_counts,
                         expected_query_counts=expected_la_queries,
@@ -3009,7 +3103,7 @@ def _whole_run_input_checks(cfg: Mapping[str, Any], repo: Path) -> list[dict[str
         generation_rows = 0
         generation_missing: list[str] = []
         for _fmt, parquet_path in _planned_primary_units(
-            primary_records, family, repo / str(cfg["pl"]["results_dir"])
+            primary_records, family, _model_results_dir(repo, cfg, family, "pl")
         ) if primary_records else []:
             generation_path = parquet_path.with_suffix(".generations.jsonl")
             if not generation_path.is_file():
@@ -3029,16 +3123,19 @@ def _whole_run_input_checks(cfg: Mapping[str, Any], repo: Path) -> list[dict[str
             )
         )
 
-    pd_root = repo / str(cfg["pd"]["results_dir"])
     for family in families:
+        pd_root = _model_results_dir(repo, cfg, family, "pd")
         required_pd: list[Path] = []
         for fmt in ("repetition", "translation"):
-            stem = f"family={family}__format={fmt}__pass=pd__source=matched"
-            required_pd.extend((pd_root / f"{stem}.parquet", pd_root / f"{stem}.resid.npy"))
+            parquet = input_unit_path(
+                pd_root, cfg, family,
+                f"family={{family}}__format={fmt}__pass=pd__source=matched.parquet",
+            )
+            required_pd.extend((parquet, parquet.with_suffix(".resid.npy")))
         required_pd.extend(
             (
-                pd_root / f"family={family}__pass=pd__source=flores.mean.npy",
-                pd_root / f"family={family}__pass=pd__source=flores.last.npy",
+                input_unit_path(pd_root, cfg, family, "family={family}__pass=pd__source=flores.mean.npy"),
+                input_unit_path(pd_root, cfg, family, "family={family}__pass=pd__source=flores.last.npy"),
             )
         )
         missing_pd = [str(path) for path in required_pd if not path.is_file()]
@@ -3053,28 +3150,37 @@ def _whole_run_input_checks(cfg: Mapping[str, Any], repo: Path) -> list[dict[str
         )
 
     e2_expected_formats = ("repetition", "translation", "cloze")
-    primary_e2_root = repo / "results/analysis/m1/primary"
-    if not (primary_e2_root / "e2_job_summary.json").is_file():
-        e2_summary_missing = True
-    else:
-        e2_summary_missing = False
+    primary_e2_root = scoped_output_root(cfg, "results", repo=repo) / "analysis/m1/primary"
+    primary_summary_missing = any(
+        not (
+            repo / scale_paths(dict(cfg), family)["results"] / "analysis/m1/primary/e2_job_summary.json"
+            if family in cfg.get("scale", {}).get("models", {})
+            else primary_e2_root / "e2_job_summary.json"
+        ).is_file()
+        for family in families
+    )
     rows.append(
         _check_inputs_row(
             "E2 primary summary",
             "all",
-            "missing" if e2_summary_missing else "present",
+            "missing" if primary_summary_missing else "present",
             "results/analysis/m1/primary/e2_job_summary.json",
-            not e2_summary_missing,
+            not primary_summary_missing,
         )
     )
     for family in families:
+        family_e2_root = (
+            repo / scale_paths(dict(cfg), family)["results"] / "analysis/m1/primary"
+            if family in cfg.get("scale", {}).get("models", {})
+            else primary_e2_root
+        )
         observed_by_format: dict[str, int | str] = {}
         sidecar_mismatches: list[str] = []
         missing_e2: list[str] = []
         total_rows = 0
         for fmt in e2_expected_formats:
             filename = f"family={family}__format={fmt}__pass=m1__source=primary.parquet"
-            parquet_path = primary_e2_root / filename
+            parquet_path = family_e2_root / filename
             sidecar_path = parquet_path.with_name(parquet_path.stem + ".provenance.json")
             if not parquet_path.is_file() or not sidecar_path.is_file():
                 missing_e2.extend(str(path) for path in (parquet_path, sidecar_path) if not path.is_file())
@@ -3106,13 +3212,20 @@ def _whole_run_input_checks(cfg: Mapping[str, Any], repo: Path) -> list[dict[str
             )
         )
 
-    trial_e2_root = repo / "results/analysis/m1/trial"
+    trial_e2_root = scoped_output_root(cfg, "results", repo=repo) / "analysis/m1/trial"
     trial_missing: list[str] = []
     trial_mismatches: list[str] = []
+    trial_summary_missing = False
     for family in families:
+        family_trial_root = (
+            repo / scale_paths(dict(cfg), family)["results"] / "analysis/m1/trial"
+            if family in cfg.get("scale", {}).get("models", {})
+            else trial_e2_root
+        )
+        trial_summary_missing |= not (family_trial_root / "e2_job_summary.json").is_file()
         for fmt in ("repetition", "translation"):
             filename = f"family={family}__format={fmt}__pass=m1__source=trial.parquet"
-            parquet_path = trial_e2_root / filename
+            parquet_path = family_trial_root / filename
             sidecar_path = parquet_path.with_name(parquet_path.stem + ".provenance.json")
             if not parquet_path.is_file() or not sidecar_path.is_file():
                 trial_missing.extend(str(path) for path in (parquet_path, sidecar_path) if not path.is_file())
@@ -3126,7 +3239,6 @@ def _whole_run_input_checks(cfg: Mapping[str, Any], repo: Path) -> list[dict[str
                     trial_mismatches.append(f"{family}/{fmt}")
             except (OSError, ValueError, TypeError, json.JSONDecodeError):
                 trial_mismatches.append(f"{family}/{fmt}")
-    trial_summary_missing = not (trial_e2_root / "e2_job_summary.json").is_file()
     rows.append(
         _check_inputs_row(
             "E2 trial inputs",
@@ -3138,7 +3250,7 @@ def _whole_run_input_checks(cfg: Mapping[str, Any], repo: Path) -> list[dict[str
         )
     )
 
-    gate_paths = (repo / "reports/E5_gate.csv", repo / "reports/E5_gate.md")
+    gate_paths = (_report_path(repo, "E5_gate.csv"), _report_path(repo, "E5_gate.md"))
     missing_gate = [str(path) for path in gate_paths if not path.is_file()]
     rows.append(
         _check_inputs_row(
@@ -3163,15 +3275,64 @@ def _input_check_markdown(rows: list[Mapping[str, str]]) -> str:
 
 
 def _collect_e2_summary(
-    repo: Path, *, families: list[str], sources: tuple[str, ...] = ("trial", "primary")
+    repo: Path, cfg: Mapping[str, Any], *, families: list[str], sources: tuple[str, ...] = ("trial", "primary")
 ) -> tuple[pd.DataFrame, dict[str, Any]]:
     """Validate E2 outputs/provenance and summarize maximum mean M1 probabilities."""
+    global _ACTIVE_SCOPE
+    global _RNG_MODEL_BY_ID
+    if _ACTIVE_SCOPE is not None and _ACTIVE_SCOPE.group:
+        combined: list[pd.DataFrame] = []
+        source_results: dict[str, Any] = {}
+        units: list[dict[str, Any]] = []
+        infos: list[dict[str, Any]] = []
+        group_scope = _ACTIVE_SCOPE
+        try:
+            for family in families:
+                scale_group = bool(group_scope.scale)
+                model_results = (
+                    repo / "results/scale" / family
+                    if scale_group else repo / "results/scale/_equiv" / family
+                )
+                model_reports = (
+                    repo / "reports/scale" / family
+                    if scale_group else repo / "reports/scale/_equiv" / family
+                )
+                _ACTIVE_SCOPE = AnalysisScope(
+                    label=family,
+                    family=family,
+                    rng_key=(
+                        str(cfg["scale"]["models"][family]["family"])
+                        if scale_group else family
+                    ),
+                    results_root=model_results,
+                    reports_root=model_reports,
+                    equiv=not scale_group,
+                    scale=scale_group,
+                )
+                frame, info = _collect_e2_summary(repo, cfg, families=[family], sources=sources)
+                combined.append(frame)
+                infos.append(info)
+                source_results[family] = info["sources"]
+                units.extend(info["units"])
+        finally:
+            _ACTIVE_SCOPE = group_scope
+        return pd.concat(combined, ignore_index=True), {
+            "sources": source_results,
+            "units": units,
+            "gate_a_max_abs_delta": {
+                source: max(
+                    (float(info.get("gate_a_max_abs_delta", {}).get(source) or 0.0) for info in infos),
+                    default=0.0,
+                )
+                for source in sources
+            },
+        }
     source_summaries: dict[str, dict[str, Any]] = {}
     source_results: dict[str, dict[str, Any]] = {}
     units: list[dict[str, Any]] = []
     maxima: list[dict[str, Any]] = []
     for source in sources:
-        summary_path = repo / "results/analysis/m1" / source / "e2_job_summary.json"
+        summary_path = _results_path(repo, Path("analysis/m1") / source / "e2_job_summary.json")
         if not summary_path.is_file():
             raise FileNotFoundError(f"Missing E2 job summary: {summary_path.relative_to(repo)}")
         source_summary = json.loads(summary_path.read_text(encoding="utf-8"))
@@ -3208,7 +3369,7 @@ def _collect_e2_summary(
         for family in families:
             for fmt in formats:
                 filename = f"family={family}__format={fmt}__pass=m1__source={source}.parquet"
-                parquet_path = repo / "results/analysis/m1" / source / filename
+                parquet_path = _results_path(repo, Path("analysis/m1") / source / filename)
                 sidecar_path = parquet_path.with_name(parquet_path.stem + ".provenance.json")
                 if not parquet_path.is_file() or not sidecar_path.is_file():
                     raise FileNotFoundError(f"E2 output or provenance is missing for {source}/{family}/{fmt}")
@@ -3360,7 +3521,7 @@ def _bootstrap_curve_summary(
             seed=seed,
             key=bootstrap_key(
                 item_set,
-                str(identity["model"]),
+                _rng_model_value(str(identity["model"])),
                 str(identity["format"]),
                 template=str(analysis_config["bootstrap_key_template"]),
             ),
@@ -3412,7 +3573,7 @@ def _write_checkpoint_figures(
     matplotlib.use("Agg", force=True)
     import matplotlib.pyplot as plt
 
-    figure_root = repo / "reports/figures"
+    figure_root = _report_path(repo, "figures")
     figure_root.mkdir(parents=True, exist_ok=True)
     model_to_family = {model: family for family, model in model_by_family.items()}
     created: list[str] = []
@@ -3745,7 +3906,7 @@ def _make_adjudication_draft(
     if "[ ]" in abstract or "[computed" in abstract:
         raise AssertionError("The selected abstract still has an unfilled computed bracket")
 
-    draft_path = repo / "reports/adjudication_draft.md"
+    draft_path = _report_path(repo, "adjudication_draft.md")
     body = [
         "DRAFT — not final. The human finalises this as reports/adjudication.md and commits it (AGENTS.md rule 30).",
         "",
@@ -3870,7 +4031,7 @@ def _run_checkpoint_h_trial_smoke(
         )
     else:
         a10 = _build_a10_table(competence)
-    e2_summary, e2_info = _collect_e2_summary(repo, families=families, sources=("trial",))
+    e2_summary, e2_info = _collect_e2_summary(repo, cfg, families=families, sources=("trial",))
     e5_rows = la_summary.loc[
         la_summary["metric"].astype(str).isin(
             {"max_LA", "max_LA_all_layer_sensitivity", "D_en", "D_en_window_mean", "gate_failed_layer", "undefined_denominator_layer"}
@@ -3894,7 +4055,7 @@ def _run_checkpoint_h_trial_smoke(
         ]
     )
 
-    output_root = repo / "results/analysis/trial/checkpoint_h_smoke"
+    output_root = scoped_output_root(cfg, "results", repo=repo) / "analysis/trial/checkpoint_h_smoke"
     output_root.mkdir(parents=True, exist_ok=True)
     e2_units = pd.DataFrame.from_records(e2_info["units"])
     outputs: dict[str, int] = {}
@@ -3939,7 +4100,7 @@ def _run_checkpoint_h_stage(
     analysis_identity: AnalysisCommitIdentity,
 ) -> dict[str, Any]:
     """Collect E2–E5 outputs, assert reference facts, and write the Checkpoint-H draft."""
-    draft_final = repo / "reports/adjudication.md"
+    draft_final = _report_path(repo, "adjudication.md")
     if draft_final.exists():
         raise FileExistsError("reports/adjudication.md already exists; the agent never writes or overwrites it")
     frozen_commit = analysis_identity.frozen_analysis_commit
@@ -4030,9 +4191,9 @@ def _run_checkpoint_h_stage(
     holm = _build_holm_summary(holm_raw)
     decision_table, verdict_table = _build_checkpoint_rules(rules, la_summary)
     a10 = _build_a10_table(competence)
-    e2_summary, e2_info = _collect_e2_summary(repo, families=families)
+    e2_summary, e2_info = _collect_e2_summary(repo, cfg, families=families)
 
-    report_root = repo / "reports"
+    report_root = _report_path(repo, "")
     report_root.mkdir(parents=True, exist_ok=True)
     e2_summary.to_csv(report_root / "E2-E5_e2.csv", index=False)
     e2_units = pd.DataFrame.from_records(e2_info["units"])
@@ -4056,7 +4217,7 @@ def _run_checkpoint_h_stage(
     la_sensitivity = _checkpoint_la_sensitivity_table(la_summary)
     la_sensitivity.to_csv(report_root / "checkpoint_h_la_sensitivity.csv", index=False)
     family_by_model = {
-        str(spec["hf_id"]): family for family, spec in study_models(dict(cfg)).items()
+        str(spec["hf_id"]): family for family, spec in _analysis_model_specs(cfg).items()
     }
     argmax_layers = _build_checkpoint_argmax_layers(
         rules, la_summary, la_by_family, family_by_model
@@ -4074,6 +4235,32 @@ def _run_checkpoint_h_stage(
         ]
     )
     undefined_table.to_csv(report_root / "E2-E5_undefined_layers.csv", index=False)
+    if _ACTIVE_SCOPE is not None and _ACTIVE_SCOPE.group and _ACTIVE_SCOPE.scale:
+        grouped_files = (
+            "E2-E5_e2.csv", "E2-E5_e2_units.csv", "E2-E5_landmarks.csv",
+            "E2-E5_c1.csv", "E2-E5_rules.csv", "E2-E5_holm.csv",
+            "checkpoint_h_rules.csv", "checkpoint_h_verdicts.csv", "E2-E5_a10.csv",
+            "E2-E5_la_curves.csv", "E2-E5_e5.csv", "checkpoint_h_la_sensitivity.csv",
+            "checkpoint_h_argmax_layers.csv", "E2-E5_undefined_layers.csv",
+        )
+        for label, spec in _analysis_model_specs(cfg).items():
+            model_id = str(spec["hf_id"])
+            model_report_root = repo / "reports/scale" / label
+            model_report_root.mkdir(parents=True, exist_ok=True)
+            for filename in grouped_files:
+                grouped_path = report_root / filename
+                if not grouped_path.is_file():
+                    continue
+                frame = pd.read_csv(grouped_path)
+                if "family" in frame.columns and frame["family"].astype(str).eq(label).any():
+                    selected = frame.loc[frame["family"].astype(str).eq(label)]
+                elif "model" in frame.columns:
+                    selected = frame.loc[frame["model"].astype(str).isin({label, model_id})]
+                elif "model_id" in frame.columns:
+                    selected = frame.loc[frame["model_id"].astype(str).isin({label, model_id})]
+                else:
+                    continue
+                selected.to_csv(model_report_root / filename, index=False)
     e3_rows = landmarks_table.loc[
         landmarks_table["item_set"].astype(str).isin({"cf729", "main"})
         & landmarks_table["metric_variant"].astype(str).isin({"s", "s1"})
@@ -4245,14 +4432,14 @@ def _run_checkpoint_figures_stage(
     analysis_identity: AnalysisCommitIdentity,
 ) -> dict[str, Any]:
     """Render plots from Checkpoint-H CSVs without recomputing analysis quantities."""
-    report_root = repo / "reports"
+    report_root = _report_path(repo, "")
     curve_path = report_root / "E2-E5_la_curves.csv"
     e5_path = report_root / "E2-E5_e5.csv"
     if not curve_path.is_file() or not e5_path.is_file():
         raise FileNotFoundError("The figures stage requires completed Checkpoint-H curve and E5 tables")
     curve_report = pd.read_csv(curve_path)
     e5_rows = pd.read_csv(e5_path)
-    model_specs = study_models(dict(cfg))
+    model_specs = _analysis_model_specs(cfg)
     model_by_family = {family: str(spec["hf_id"]) for family, spec in model_specs.items()}
     family_by_model = {model: family for family, model in model_by_family.items()}
     la_by_family: dict[str, pd.DataFrame] = {}
@@ -4309,15 +4496,32 @@ def run_analysis(
     confirm_checkpoint_h: bool = False,
     stages: str = "all",
     family: str | None = None,
+    model: str | None = None,
+    equiv: bool = False,
+    equiv_group: bool = False,
+    tier: str | None = None,
 ) -> dict[str, Any]:
     """Run selected frozen analysis stages, never opening primary data without confirmation."""
     refuse_primary_without_checkpoint_h(source, confirm_checkpoint_h)
     cfg = load_config(config_path)
+    global _ACTIVE_SCOPE
+    scopes = apply_analysis_selection(
+        cfg, model, repo=repo, equiv=equiv, equiv_group=equiv_group, tier=tier
+    )
+    _ACTIVE_SCOPE = scopes[0] if model is not None or equiv_group or tier is not None else None
+    _RNG_MODEL_BY_ID = {
+        str(spec["hf_id"]): str(spec["family"])
+        for spec in cfg.get("scale", {}).get("models", {}).values()
+    } if tier is not None else {}
+    if model is not None and family is not None:
+        raise ValueError("specify either --model or --family, not both")
+    if model is not None:
+        family = model
     if stages == "check_inputs":
         if source != "primary":
             raise ValueError("check_inputs is defined only for the primary source")
         if family is not None:
-            raise ValueError("check_inputs always checks all configured families; omit --family")
+            raise ValueError("check_inputs always checks all configured models; omit --family/--model")
         executed_commit = subprocess.run(
             ["git", "rev-parse", "HEAD"],
             cwd=repo,
@@ -4448,8 +4652,14 @@ def main(argv: list[str] | None = None) -> int:
         choices=("core", "competence", "c1", "checkpoint_h", "figures", "all", "check_inputs"),
         default="all",
     )
-    parser.add_argument("--family", choices=TRIAL_FAMILIES)
+    parser.add_argument("--family", choices=TRIAL_FAMILIES, help=argparse.SUPPRESS)
+    parser.add_argument("--model", help="one original family or registered scale model label")
+    parser.add_argument("--equiv", action="store_true", help="write an original-family equivalence run under the isolated _equiv root")
+    parser.add_argument("--equiv-group", action="store_true", help="run the original three-family cross-model stage once under reports/scale/_equiv/_group")
+    parser.add_argument("--tier", choices=("large", "small"), help="run the registered scale tier as one grouped stage")
     args = parser.parse_args(argv)
+    if args.family is not None and args.model is not None:
+        parser.error("specify either --model or --family, not both")
     try:
         refuse_primary_without_checkpoint_h(args.source, args.confirm_checkpoint_h)
     except PermissionError as exc:
@@ -4464,6 +4674,10 @@ def main(argv: list[str] | None = None) -> int:
             confirm_checkpoint_h=args.confirm_checkpoint_h,
             stages=args.stages,
             family=args.family,
+            model=args.model,
+            equiv=args.equiv,
+            equiv_group=args.equiv_group,
+            tier=args.tier,
         )
     _LOGGER.info("output summary: %s", json.dumps(result, sort_keys=True))
     _LOGGER.info("final summary: source=%s wall_time_seconds=%.3f", args.source, time.perf_counter() - started)

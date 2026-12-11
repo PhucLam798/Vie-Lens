@@ -42,7 +42,8 @@ from vilens.analysis.m1 import (
     vocabulary_prefix_index,
 )
 from vilens.cli import StageTimer, setup_logging
-from vilens.config import load_config
+from vilens.config import load_config, scale_paths
+from vilens.scale_analysis import apply_analysis_selection, current_scope, input_family_key, scoped_output_root
 from vilens.data import load_prompt_file, prompt_file_paths
 from vilens.lens import LensHead
 from vilens.preflight import Check, format_checks, run_preflight
@@ -97,7 +98,14 @@ def _inputs_and_records(cfg: Mapping[str, Any], source: str) -> tuple[list[str],
 def _preflight(cfg: dict[str, Any], source: str, *, gpu: bool) -> list[Any]:
     """Run standard login-node preflight without loading weights or reading P-L results."""
     inputs, records = _inputs_and_records(cfg, source)
-    output_dir = Path("results/analysis/m1") / source
+    output_dir = scoped_output_root(cfg, "results", repo=REPO) / "analysis/m1" / source
+    output_dirs = [output_dir]
+    scope = current_scope(cfg)
+    if scope is not None and scope.group and scope.scale:
+        output_dirs.extend(
+            REPO / scale_paths(dict(cfg), str(label))["results"] / "analysis/m1" / source
+            for label in cfg["pd"]["families"]
+        )
     checks = run_preflight(
         cfg,
         repo_root=REPO,
@@ -106,48 +114,67 @@ def _preflight(cfg: dict[str, Any], source: str, *, gpu: bool) -> list[Any]:
         inputs=inputs,
         families=list(cfg["pd"]["families"]),
         records=records,
-        output_dirs=[output_dir],
+        output_dirs=output_dirs,
         entrypoint=Path(__file__),
     )
     if source == "primary":
-        checks.append(
-            _e2_inputs_resolve(
-                records,
-                list(cfg["pd"]["families"]),
-                REPO / cfg_results_dir(source),
-            )
-        )
+        scope = current_scope(cfg)
+        if scope is not None and scope.group and scope.scale:
+            for family in cfg["pd"]["families"]:
+                checks.append(_e2_inputs_resolve(
+                    records, [str(family)], REPO / cfg_results_dir(source, cfg, str(family)), cfg
+                ))
+        else:
+            checks.append(_e2_inputs_resolve(
+                records, list(cfg["pd"]["families"]), REPO / cfg_results_dir(source, cfg), cfg
+            ))
     return checks
 
 
-def _unit_parquet_path(source: str, family: str, fmt: str, shard: int) -> Path:
+def _unit_parquet_path(
+    source: str, family: str, fmt: str, shard: int, cfg: Mapping[str, Any]
+) -> Path:
     """Resolve a trial P-L output parquet from its registered unit key."""
     unit = {
         "condition": "diac",
-        "family": family,
+        "family": input_family_key(cfg, family),
         "fewshot_set": "none",
         "format": fmt,
         "pass": "pl",
         "shard": shard,
     }
-    results_dir = Path(cfg_results_dir(source))
+    results_dir = Path(cfg_results_dir(source, cfg, family))
     return io.unit_paths(REPO / results_dir, unit)[0]
 
 
-def cfg_results_dir(source: str) -> str:
+def cfg_results_dir(
+    source: str, cfg: Mapping[str, Any] | None = None, family: str | None = None
+) -> str:
     """Return the registered P-L result root for primary or trial inputs."""
+    scope = current_scope(cfg) if cfg is not None else None
+    if scope is not None and scope.group and scope.scale and family is not None:
+        return str(
+            scope.results_root.parent / family / ("pl" if source == "primary" else "pl_trial")
+        )
+    if scope is not None and scope.scale and not scope.group:
+        return str(
+            cfg["pl"]["results_dir"]
+            if source == "primary"
+            else cfg["pl"]["trial"]["results_dir"]
+        )
     return "results/pl" if source == "primary" else "results/pl_trial2"
 
 
 def _expected_primary_units(
-    records: Sequence[Mapping[str, Any]], family: str, results_dir: Path
+    records: Sequence[Mapping[str, Any]], family: str, results_dir: Path,
+    cfg: Mapping[str, Any] | None = None,
 ) -> tuple[list[tuple[str, Path]], dict[str, tuple[int, int]], list[str]]:
     """Resolve primary unit paths from P-L's shared unit key and prompt shards."""
     grouped: dict[tuple[tuple[str, str], ...], dict[str, Any]] = {}
     prompt_counts: dict[str, int] = {}
     for record in records:
         fmt = str(record["format"])
-        key = pl_unit_key(family, record)
+        key = pl_unit_key(input_family_key(cfg or {}, family), record)
         signature = tuple((name, str(value)) for name, value in sorted(key.items()))
         grouped.setdefault(signature, {"format": fmt, "key": key, "prompts": 0})["prompts"] += 1
         prompt_counts[fmt] = prompt_counts.get(fmt, 0) + 1
@@ -176,7 +203,8 @@ def _expected_primary_units(
 
 
 def _e2_inputs_resolve(
-    records: Sequence[Mapping[str, Any]], families: Sequence[str], results_dir: Path
+    records: Sequence[Mapping[str, Any]], families: Sequence[str], results_dir: Path,
+    cfg: Mapping[str, Any] | None = None,
 ) -> Check:
     """Check every expected primary P-L unit and its E2-required sidecars by path only."""
     summaries: list[str] = []
@@ -191,7 +219,7 @@ def _e2_inputs_resolve(
         )
     try:
         for family in families:
-            _units, counts, family_missing = _expected_primary_units(records, family, results_dir)
+            _units, counts, family_missing = _expected_primary_units(records, family, results_dir, cfg)
             missing.extend(family_missing)
             summaries.append(
                 f"{family}: "
@@ -217,19 +245,20 @@ def _result_units(
     formats: Sequence[str],
     *,
     primary_records: Sequence[Mapping[str, Any]] | None = None,
+    cfg: Mapping[str, Any],
 ) -> list[tuple[str, Path]]:
     """Enumerate P-L unit paths using the P-L plan for primary inputs."""
-    root = REPO / cfg_results_dir(source)
+    root = REPO / cfg_results_dir(source, cfg, family)
     units: list[tuple[str, Path]] = []
     if source == "primary":
         if primary_records is None:
             raise ValueError("Primary P-L unit resolution requires the P-L-sharded prompt records")
-        expected, _counts, missing = _expected_primary_units(primary_records, family, root)
+        expected, _counts, missing = _expected_primary_units(primary_records, family, root, cfg)
         if missing:
             raise FileNotFoundError("Missing E2 primary P-L unit files: " + ", ".join(missing[:12]))
         return [(fmt, path) for fmt, path in expected if fmt in formats]
     for fmt in formats:
-        parquet_path = _unit_parquet_path(source, family, fmt, 0)
+        parquet_path = _unit_parquet_path(source, family, fmt, 0, cfg)
         if parquet_path.is_file():
             units.append((fmt, parquet_path))
     if not units:
@@ -772,20 +801,28 @@ def _run_source_once(cfg: dict[str, Any], source: str, run_git: Any) -> dict[str
     """Run checked M1 units for one source and return exact count summaries."""
     concepts = _eligible_concepts()
     target_forms = _load_target_forms()
-    output_root = REPO / "results/analysis/m1" / source
+    output_root = scoped_output_root(cfg, "results", repo=REPO) / "analysis/m1" / source
     output_root.mkdir(parents=True, exist_ok=True)
     formats = PRIMARY_FORMATS if source == "primary" else ("repetition", "translation")
     primary_records = _inputs_and_records(cfg, "primary")[1] if source == "primary" else None
     unit_summaries: list[dict[str, Any]] = []
     family_summaries: list[dict[str, Any]] = []
     for family in cfg["pd"]["families"]:
+        family_key = input_family_key(cfg, str(family))
+        scope = current_scope(cfg)
+        family_output_root = (
+            REPO / scale_paths(dict(cfg), str(family))["results"] / "analysis/m1" / source
+            if scope is not None and scope.group and scope.scale
+            else output_root
+        )
+        family_output_root.mkdir(parents=True, exist_ok=True)
         family_started = time.perf_counter()
         loaded = models.load(cfg, family, device=torch.device("cuda"))
         if source == "primary":
             relevant_ids = sorted(
                 concept_id
                 for concept_id, concept in concepts.items()
-                if str(concept.get(f"m1_eligible_{family}", "false")).lower() == "true"
+                if str(concept.get(f"m1_eligible_{models.model_entry(cfg, family).family}", "false")).lower() == "true"
             )
         else:
             relevant_ids = sorted(
@@ -793,14 +830,14 @@ def _run_source_once(cfg: dict[str, Any], source: str, run_git: Any) -> dict[str
                     str(row["concept_id"])
                     for fmt in formats
                     for _, path in _result_units(
-                        source, family, (fmt,), primary_records=primary_records
+                        source, family, (fmt,), primary_records=primary_records, cfg=cfg
                     )
                     for row in _read_jsonl(path.with_suffix(".resid_index.jsonl"))
                 }
             )
         token_sets = _token_id_sets(
             loaded.tokenizer,
-            family,
+            family_key,
             relevant_ids,
             target_forms,
             concepts,
@@ -829,7 +866,7 @@ def _run_source_once(cfg: dict[str, Any], source: str, run_git: Any) -> dict[str
             unit_frames: list[pd.DataFrame] = []
             expected_row_count = 0
             for _unit_format, path in _result_units(
-                source, family, (fmt,), primary_records=primary_records
+                source, family, (fmt,), primary_records=primary_records, cfg=cfg
             ):
                 unit_frame, unit_expected, consistency_metrics = _compute_unit(
                     loaded,
@@ -959,7 +996,7 @@ def _run_source_once(cfg: dict[str, Any], source: str, run_git: Any) -> dict[str
                 model_id=model_id,
                 model_revision=revision,
                 dtype="torch.bfloat16",
-                batch_size=int(cfg["inference"]["batch_size"][family]),
+                batch_size=int(cfg["inference"]["batch_size"][family_key]),
                 expected_row_count=expected_row_count,
                 run_git=run_git,
                 model_loads=[
@@ -973,7 +1010,7 @@ def _run_source_once(cfg: dict[str, Any], source: str, run_git: Any) -> dict[str
             )
             filename = f"family={family}__format={fmt}__pass=m1__source={source}.parquet"
             complete, reason = io.unit_is_complete(
-                output_root,
+                family_output_root,
                 unit_key,
                 provenance,
                 cfg["runtime"]["provenance_compare"],
@@ -985,7 +1022,7 @@ def _run_source_once(cfg: dict[str, Any], source: str, run_git: Any) -> dict[str
                 _LOGGER.info("write M1 unit %s/%s: %s", family, fmt, reason)
                 io.write_unit(
                     frame,
-                    output_root,
+                    family_output_root,
                     provenance,
                     columns=io.LENS_COLUMNS,
                     sort_by=["format", "concept_id", "target_lang", "target_variant", "layer"],
@@ -1219,11 +1256,37 @@ def _write_job_summary(path: Path, summary: Mapping[str, Any]) -> None:
     temporary.replace(path)
 
 
+def _family_result(result: Mapping[str, Any], label: str) -> dict[str, Any]:
+    """Select one model's already-computed E2 summary without changing its gates."""
+    families = [item for item in result.get("families", []) if str(item.get("family")) == label]
+    units = [item for item in result.get("units", []) if str(item.get("family")) == label]
+    selected: dict[str, Any] = {
+        key: value for key, value in result.items()
+        if key not in {"families", "units", "gate_a_by_family", "gate_a_control_by_family", "gate_b_by_family"}
+    }
+    selected["families"] = families
+    selected["units"] = units
+    for name in ("gate_a_by_family", "gate_a_control_by_family", "gate_b_by_family"):
+        values = result.get(name, {})
+        if label in values:
+            selected[name] = {label: values[label]}
+    if families:
+        gate_a = families[0].get("gate_a", {})
+        selected["gate_a_max_abs_delta"] = gate_a.get("max_abs_delta")
+        selected["gate_a_max_relative_delta"] = gate_a.get("max_relative_delta")
+        selected["gate_a_matched_count"] = gate_a.get("matched_count")
+        selected["gate_a_failed_count"] = gate_a.get("failed_count")
+    return selected
+
+
 def main(argv: list[str] | None = None) -> int:
     """Parse job options, preflight without weights, or run M1 on a GPU."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", default="configs/experiments.yaml")
     parser.add_argument("--source", choices=("trial", "primary"), required=True)
+    parser.add_argument("--model", help="one original family or registered scale model label")
+    parser.add_argument("--tier", choices=("large", "small"), help="registered scale tier")
+    parser.add_argument("--equiv", action="store_true", help="write an original-family equivalence run under results/scale/_equiv")
     parser.add_argument("--with-trial-check", action="store_true")
     parser.add_argument("--preflight-only", action="store_true")
     args = parser.parse_args(argv)
@@ -1232,6 +1295,12 @@ def main(argv: list[str] | None = None) -> int:
     global _LOGGER
     _LOGGER = setup_logging("job_e2_m1", REPO / "logs")
     cfg = load_config(args.config)
+    if args.tier is not None and (args.model is not None or args.equiv):
+        parser.error("--tier cannot be combined with --model or --equiv")
+    try:
+        apply_analysis_selection(cfg, args.model, repo=REPO, equiv=args.equiv, tier=args.tier)
+    except ValueError as exc:
+        parser.error(str(exc))
     run_git = capture_run_git(REPO, cfg)
     checks = _preflight(cfg, args.source, gpu=not args.preflight_only)
     _LOGGER.info("preflight checks:\n%s", format_checks(checks))
@@ -1258,20 +1327,39 @@ def main(argv: list[str] | None = None) -> int:
         "code_tree_sha256": run_git.code_tree_sha256,
         "result": result,
     }
-    if args.source == "primary":
+    scope = current_scope(cfg)
+    if scope is not None and scope.group and scope.scale:
+        for family in cfg["pd"]["families"]:
+            label = str(family)
+            model_root = REPO / scale_paths(dict(cfg), label)["results"] / "analysis/m1"
+            if args.source == "primary":
+                trial_summary = dict(run_summary)
+                trial_summary.update(source="trial", result=_family_result(result["trial_check"], label))
+                _write_job_summary(model_root / "trial/e2_job_summary.json", trial_summary)
+                model_result = {
+                    "trial_check": _family_result(result["trial_check"], label),
+                    "primary": _family_result(result["primary"], label),
+                }
+            else:
+                model_result = _family_result(result, label)
+            model_summary = dict(run_summary)
+            model_summary["result"] = model_result
+            _write_job_summary(model_root / args.source / "e2_job_summary.json", model_summary)
+    elif args.source == "primary":
         trial_summary = dict(run_summary)
         trial_summary.update(
             source="trial",
             result=result["trial_check"],
         )
         _write_job_summary(
-            REPO / "results/analysis/m1/trial/e2_job_summary.json",
+            scoped_output_root(cfg, "results", repo=REPO) / "analysis/m1/trial/e2_job_summary.json",
             trial_summary,
         )
-    _write_job_summary(
-        REPO / "results/analysis/m1" / args.source / "e2_job_summary.json",
-        run_summary,
-    )
+    if scope is None or not (scope.group and scope.scale):
+        _write_job_summary(
+            scoped_output_root(cfg, "results", repo=REPO) / "analysis/m1" / args.source / "e2_job_summary.json",
+            run_summary,
+        )
     _LOGGER.info(
         "final summary: job_id=%s gpu=%s peak_gpu_memory_bytes=%s wall_time_seconds=%.3f counts_and_checks=%s",
         os.environ.get("SLURM_JOB_ID", "login-node"),

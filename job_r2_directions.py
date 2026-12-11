@@ -40,7 +40,13 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", default="configs/experiments.yaml")
     parser.add_argument("--preflight-only", action="store_true")
+    parser.add_argument("--model", help="one original family or registered scale model label")
+    parser.add_argument("--tier", choices=("large", "small"), help="registered scale tier")
+    parser.add_argument("--equiv", action="store_true", help="write an original-family equivalence run under the isolated _equiv root")
+    parser.add_argument("--equiv-group", action="store_true", help="write the three-family original equivalence run under _equiv/_group")
     args = parser.parse_args(argv)
+    if args.equiv_group and (args.model is not None or args.equiv or args.tier is not None):
+        parser.error("--equiv-group cannot be combined with --model or --equiv")
 
     from vilens.config import load_config
     from vilens.locks import ensure_adjudication_committed
@@ -49,6 +55,15 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     cfg_path = resolve_repo_path(args.config)
     cfg = load_config(cfg_path)
+    from vilens.scale_analysis import apply_analysis_selection
+    try:
+        scopes = apply_analysis_selection(
+            cfg, args.model, repo=REPO, equiv=args.equiv, equiv_group=args.equiv_group,
+            tier=args.tier,
+        )
+    except ValueError as exc:
+        parser.error(str(exc))
+    analyze_r2._ACTIVE_SCOPE = scopes[0] if args.model is not None or args.equiv_group or args.tier is not None else None
     ensure_adjudication_committed(REPO)
     commit, dirty = git_state(REPO)
     if dirty:

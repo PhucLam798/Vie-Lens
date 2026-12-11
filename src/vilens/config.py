@@ -11,7 +11,7 @@ import yaml
 
 _EXPECTED_TOP_LEVEL = {
     "seed", "paths", "data", "prereg", "models", "text", "manifests", "runtime",
-    "e0", "e1", "flores", "pd", "pl", "e9_analysis", "r10_analysis", "analysis", "r_battery_e4", "steering", "e6", "e7", "inference", "reference_facts"
+    "e0", "e1", "flores", "pd", "pl", "e9_analysis", "r10_analysis", "analysis", "r_battery_e4", "steering", "e6", "e7", "inference", "reference_facts", "r5", "scale"
 }
 _REVISION = re.compile(r"^[0-9a-fA-F]{40}$")
 _MODEL_FAMILIES = {"gemma", "qwen", "llama"}
@@ -20,6 +20,16 @@ _MODULE_PATH_KEYS = {"decoder", "lm_head", "attn_out", "mlp_out"}
 
 class ConfigError(ValueError):
     """Raised when the experiment configuration is invalid."""
+
+
+def scale_paths(cfg: dict[str, Any], label: str) -> dict[str, str]:
+    """Return the isolated results and reports roots for one registered scale label."""
+    if label not in cfg.get("scale", {}).get("models", {}):
+        raise ConfigError(f"Unknown scale model label: {label}")
+    return {
+        "results": f"{str(cfg['scale']['results_root']).rstrip('/')}/{label}",
+        "reports": f"{str(cfg['scale']['reports_root']).rstrip('/')}/{label}",
+    }
 
 
 class _UniqueKeyLoader(yaml.SafeLoader):
@@ -46,6 +56,64 @@ def _validate_model_group(group: Any, name: str) -> None:
         revision = model.get("revision")
         if not isinstance(revision, str) or _REVISION.fullmatch(revision) is None:
             raise ConfigError(f"models.{name}.{model_name}.revision must be 40 hexadecimal characters")
+
+
+def _validate_scale(scale: Any) -> None:
+    """Validate the registered v1.5 scale pins and their loader paths."""
+    labels = {"gemma12b", "qwen8b", "llama8b", "gemma1b", "qwen1p7b", "llama1b"}
+    required = {
+        "family", "role", "hf_id", "revision", "cache_dir", "model_class", "decoder_path",
+        "n_layers", "d_model", "vocab_head", "tied", "early_blocks", "final_norm_path",
+        "embed_tokens_path", "module_paths",
+    }
+    if not isinstance(scale, dict) or set(scale) != {
+        "registration_tag", "registration_file", "registration_sha256", "results_root", "reports_root", "models"
+    }:
+        raise ConfigError("scale must contain registration_tag/file/sha256, results_root, reports_root, and models")
+    fixed = {
+        "registration_tag": "prereg-v1.5-scale",
+        "registration_file": "docs/prereg/v1.5_scale_extension.md",
+        "registration_sha256": "1f2345cf236b68cd09fa23a4aabd21617ca86bfc759b01d81389da6ddecbb1a2",
+        "results_root": "results/scale",
+        "reports_root": "reports/scale",
+    }
+    for key, expected in fixed.items():
+        if scale.get(key) != expected:
+            raise ConfigError(f"scale.{key} must equal {expected!r}")
+    entries = scale.get("models")
+    if not isinstance(entries, dict) or set(entries) != labels:
+        raise ConfigError("scale.models must contain exactly the six registered v1.5 labels")
+    if labels.intersection(_MODEL_FAMILIES):
+        raise ConfigError("scale model labels collide with an original family")
+    for label, entry in entries.items():
+        if not isinstance(entry, dict) or set(entry) != required:
+            missing = sorted(required - set(entry or {})) if isinstance(entry, dict) else sorted(required)
+            extra = sorted(set(entry) - required) if isinstance(entry, dict) else []
+            raise ConfigError(f"scale.models.{label} fields differ; missing={missing}, extra={extra}")
+        if entry["family"] not in _MODEL_FAMILIES or entry["role"] not in {"small", "large"}:
+            raise ConfigError(f"scale.models.{label} family/role is invalid")
+        for key in ("hf_id", "model_class", "decoder_path", "final_norm_path", "embed_tokens_path"):
+            if not isinstance(entry[key], str) or not entry[key]:
+                raise ConfigError(f"scale.models.{label}.{key} must be a non-empty string")
+        if not isinstance(entry["revision"], str) or _REVISION.fullmatch(entry["revision"]) is None:
+            raise ConfigError(f"scale.models.{label}.revision must be 40 hexadecimal characters")
+        if entry["cache_dir"] not in {"/datastore/shared/models", "/datastore/luannt/shared/models"}:
+            raise ConfigError(f"scale.models.{label}.cache_dir is not a registered model cache")
+        for key in ("n_layers", "d_model", "vocab_head"):
+            if type(entry[key]) is not int or entry[key] <= 0:
+                raise ConfigError(f"scale.models.{label}.{key} must be a positive integer")
+        if type(entry["tied"]) is not bool:
+            raise ConfigError(f"scale.models.{label}.tied must be boolean")
+        early = entry["early_blocks"]
+        if not isinstance(early, list) or len(early) != 2 or any(type(value) is not int for value in early):
+            raise ConfigError(f"scale.models.{label}.early_blocks must be a two-integer list")
+        module_paths = entry["module_paths"]
+        if not isinstance(module_paths, dict) or set(module_paths) != _MODULE_PATH_KEYS:
+            raise ConfigError(f"scale.models.{label}.module_paths must contain decoder/lm_head/attn_out/mlp_out")
+        if any(not isinstance(value, str) or not value for value in module_paths.values()):
+            raise ConfigError(f"scale.models.{label}.module_paths values must be non-empty strings")
+        if module_paths["decoder"] != entry["decoder_path"]:
+            raise ConfigError(f"scale.models.{label}.decoder_path must match module_paths.decoder")
 
 
 def load_config(path: str | Path) -> dict[str, Any]:
@@ -364,7 +432,7 @@ def load_config(path: str | Path) -> dict[str, Any]:
     steering_keys = {
         "k_grid", "random_control_k", "layers", "arms", "gen_max_new_tokens",
         "stop_strings", "max_items", "batch_size", "profile", "bootstrap_resamples",
-        "bootstrap_key_template", "random_key_template", "results_dir", "trial_results_dir",
+        "bootstrap_key_template", "random_key_template", "rate_ci", "results_dir", "trial_results_dir",
     }
     if not isinstance(steering, dict) or set(steering) != steering_keys:
         raise ConfigError("steering must contain exactly the declared E8 settings")
@@ -395,6 +463,13 @@ def load_config(path: str | Path) -> dict[str, Any]:
         raise ConfigError("steering.bootstrap_key_template differs from OPS-27")
     if steering.get("random_key_template") != "steer_random|{family}|{layer}":
         raise ConfigError("steering.random_key_template differs from OPS-27")
+    rate_ci = steering.get("rate_ci")
+    if not isinstance(rate_ci, dict) or set(rate_ci) != {"method", "level"}:
+        raise ConfigError("steering.rate_ci must contain method and level")
+    if rate_ci.get("method") != "wilson":
+        raise ConfigError("steering.rate_ci.method must be wilson")
+    if type(rate_ci.get("level")) not in {int, float} or not 0 < rate_ci["level"] < 1:
+        raise ConfigError("steering.rate_ci.level must be between 0 and 1")
     for field in ("results_dir", "trial_results_dir"):
         if not isinstance(steering.get(field), str) or not steering[field]:
             raise ConfigError(f"steering.{field} must be a non-empty string")
@@ -672,6 +747,7 @@ def load_config(path: str | Path) -> dict[str, Any]:
         raise ConfigError('models.study_set must be null, "registered", or "base"')
     _validate_model_group(models.get("registered"), "registered")
     _validate_model_group(models.get("base"), "base")
+    _validate_scale(cfg.get("scale"))
     paths = cfg.get("paths")
     if not isinstance(paths, dict) or paths.get("model_cache") != "/datastore/shared/models":
         raise ConfigError("paths.model_cache must be /datastore/shared/models")

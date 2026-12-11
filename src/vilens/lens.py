@@ -12,7 +12,7 @@ if TYPE_CHECKING:
 
 from .hooks import record
 from .models import LoadedModel
-from .tokenize import JointEncoding
+from .tokenize import JointEncoding, assert_token_ids_in_head
 
 
 class LensHead:
@@ -88,6 +88,7 @@ class LensHead:
             raise ValueError("h must have shape [positions, hidden]")
         if ids.ndim != 2 or ids.shape[0] != h.shape[0]:
             raise ValueError("ids must have shape [positions, requested_ids]")
+        assert_token_ids_in_head(ids.detach().reshape(-1).tolist(), int(self.lm_head.weight.shape[0]), "lens scoring")
         if self.position_chunk <= 0:
             raise ValueError("position_chunk must be positive")
         if h.shape[0] == 0:
@@ -116,6 +117,7 @@ class TFResult:
     lens_logprobs: np.ndarray
     model_logprobs: np.ndarray
     lens_top1: np.ndarray
+    residuals: np.ndarray | None = None
 
 
 def teacher_forced(
@@ -139,6 +141,7 @@ def teacher_forced(
         if not encoding.prefix_ok:
             raise ValueError("teacher_forced requires a valid prompt-prefix encoding")
         target_ids = tuple(encoding.target_ids)
+        assert_token_ids_in_head(target_ids, loaded.vocab_size, "teacher-forced target")
         prompt_length = len(encoding.prompt_ids)
         if prompt_length < 1 or not target_ids:
             raise ValueError("each encoding must contain a non-empty prompt and target")
@@ -213,4 +216,93 @@ def teacher_forced(
                 lens_top1=lens_top1_np[row, :, :target_count].astype(np.int64, copy=False),
             )
         )
+    return results
+
+
+def teacher_forced_pair(
+    loaded: LoadedModel,
+    lens: LensHead,
+    translators: Sequence[Any],
+    encodings: Sequence[JointEncoding],
+    *,
+    pad_id: int,
+) -> list[tuple[TFResult, TFResult]]:
+    """Score raw and tuned lens readouts from one frozen-model forward per batch."""
+    import torch
+    import torch.nn.functional as functional
+
+    if not encodings:
+        return []
+    if len(translators) != loaded.n_layers - 1:
+        raise ValueError("one tuned translator is required for every block before the final layer")
+    device = next(loaded.model.parameters()).device
+    sequences = [tuple(encoding.joint_ids) for encoding in encodings]
+    target_rows = [tuple(encoding.target_ids) for encoding in encodings]
+    positions_rows: list[tuple[int, ...]] = []
+    for encoding, sequence, target_ids in zip(encodings, sequences, target_rows, strict=True):
+        if not encoding.prefix_ok:
+            raise ValueError("teacher_forced_pair requires valid prompt-prefix encodings")
+        prompt_length = len(encoding.prompt_ids)
+        positions = tuple(prompt_length - 1 + index for index in range(len(target_ids)))
+        if prompt_length < 1 or not target_ids or not sequence or positions[-1] >= len(sequence):
+            raise ValueError("each R5 scoring encoding must contain prompt and target tokens")
+        positions_rows.append(positions)
+
+    batch_size = len(sequences)
+    max_sequence = max(map(len, sequences))
+    max_targets = max(map(len, target_rows))
+    input_ids = torch.full((batch_size, max_sequence), int(pad_id), dtype=torch.long, device=device)
+    attention_mask = torch.zeros((batch_size, max_sequence), dtype=torch.long, device=device)
+    selected_positions = torch.empty((batch_size, max_targets), dtype=torch.long, device=device)
+    for row, (sequence, positions) in enumerate(zip(sequences, positions_rows, strict=True)):
+        input_ids[row, :len(sequence)] = torch.as_tensor(sequence, dtype=torch.long, device=device)
+        attention_mask[row, :len(sequence)] = 1
+        selected_positions[row, :len(positions)] = torch.as_tensor(positions, dtype=torch.long, device=device)
+        selected_positions[row, len(positions):] = positions[0]
+
+    recording = record(
+        loaded, input_ids, attention_mask, positions=selected_positions,
+        components=False, keep_on="cpu",
+    )
+    model_logprobs = [
+        functional.log_softmax(recording.logits[row, :len(target_rows[row])].float(), dim=-1)
+        .gather(1, torch.as_tensor(target_rows[row], dtype=torch.long).reshape(-1, 1))
+        .squeeze(1).numpy().astype(np.float32, copy=False)
+        for row in range(batch_size)
+    ]
+    results: list[tuple[TFResult, TFResult]] = []
+    for row, target_ids_tuple in enumerate(target_rows):
+        target_count = len(target_ids_tuple)
+        ids = torch.as_tensor(target_ids_tuple, dtype=torch.long).reshape(-1, 1)
+        raw_layers: list[torch.Tensor] = []
+        tuned_layers: list[torch.Tensor] = []
+        for layer_index in range(loaded.n_layers + 1):
+            hidden_cpu = recording.resid[layer_index, row, :target_count]
+            hidden = hidden_cpu.to(device=device)
+            raw_lp = lens.logprobs_for(hidden, ids.to(device=device)).squeeze(-1)
+            raw_layers.append(raw_lp)
+            if 1 <= layer_index < loaded.n_layers:
+                tuned_lp = lens.logprobs_for(
+                    translators[layer_index - 1](hidden), ids.to(device=device)
+                ).squeeze(-1)
+                tuned_layers.append(tuned_lp)
+            else:
+                tuned_layers.append(raw_lp)
+        raw_np = torch.stack(raw_layers).detach().cpu().numpy().astype(np.float32, copy=False)
+        tuned_np = torch.stack(tuned_layers).detach().cpu().numpy().astype(np.float32, copy=False)
+        common = {
+            "target_ids": np.asarray(target_ids_tuple, dtype=np.int64),
+            "positions": np.asarray(positions_rows[row], dtype=np.int64),
+            "model_logprobs": model_logprobs[row],
+            "residuals": recording.resid[:, row, :target_count].to(torch.float32).cpu().numpy(),
+        }
+        raw_result = TFResult(
+            **common, lens_logprobs=raw_np,
+            lens_top1=np.empty((loaded.n_layers + 1, target_count), dtype=np.int64),
+        )
+        tuned_result = TFResult(
+            **common, lens_logprobs=tuned_np,
+            lens_top1=np.empty((loaded.n_layers + 1, target_count), dtype=np.int64),
+        )
+        results.append((raw_result, tuned_result))
     return results

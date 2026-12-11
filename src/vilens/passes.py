@@ -294,8 +294,7 @@ def build_pl_items(
 ) -> list[Item]:
     """Expand prompt records into validated correct, distractor, and path readouts."""
     from .derived import target_string
-    from .config import study_models
-    from .models import ModelSpec, load_tokenizer
+    from .models import load_tokenizer, model_entry
 
     if mode not in {"primary", "trial", "r1", "e9"}:
         raise ValueError("mode must be primary, trial, r1, or e9")
@@ -308,9 +307,8 @@ def build_pl_items(
     )
     target_map = _target_index(targets)
     distractor_map = _distractor_index(distractors)
-    model = study_models(cfg)[family]
-    spec = ModelSpec(str(cfg["models"]["study_set"]), family, str(model["hf_id"]), str(model["revision"]))
-    tokenizer = load_tokenizer(spec, Path(cfg["paths"]["model_cache"]))
+    spec = model_entry(dict(cfg), family)
+    tokenizer = load_tokenizer(spec, Path(spec.cache_dir or cfg["paths"]["model_cache"]))
     classifier = TokenClassifier(tokenizer)
     readout_cfg = cfg["pl"]["r1"] if mode == "r1" else cfg["pl"]["e9"] if mode == "e9" else cfg["pl"]
     correct_readouts = [tuple(map(str, pair)) for pair in readout_cfg["correct_readouts"]]
@@ -443,6 +441,12 @@ def build_pl_items(
         [target for _item, _prompt, target in pending],
         strict=True,
         prompt_cache={},
+        vocab_head=(
+            int(cfg["scale"]["models"][cfg["_active_model_label"]]["vocab_head"])
+            if cfg.get("_active_model_label") in cfg.get("scale", {}).get("models", {})
+            else int(cfg["reference_facts"]["x0c"]["model_dims"][family][2])
+        ),
+        context=f"P-L {family} joint tokenization",
     )
     per_item: dict[int, list[JointEncoding]] = {}
     for (item, _prompt, _target), encoding in zip(pending, encodings, strict=True):
@@ -824,10 +828,13 @@ def _score_path_forms(
     classifier: TokenClassifier,
     *,
     pad_id: int,
+    translators: Sequence[Any] | None = None,
 ) -> list[dict[str, Any]]:
-    """Score path-form first tokens at every correct Vietnamese target position."""
+    """Score P-L path tokens, optionally pairing tuned readouts from this same forward."""
     import torch
 
+    if translators is not None and len(translators) != loaded.n_layers - 1:
+        raise ValueError("one tuned translator is required for every non-final block")
     vi_indices = [index for index, item in enumerate(items) if item.target_lang == "vi" and item.path_forms]
     if not vi_indices:
         return []
@@ -875,6 +882,7 @@ def _score_path_forms(
 
     layer_count = loaded.n_layers + 1
     layer_logprobs: list[Any] = []
+    tuned_layer_logprobs: list[Any] = []
     for layer in range(layer_count):
         hidden_parts: list[Any] = []
         id_parts: list[Any] = []
@@ -894,28 +902,44 @@ def _score_path_forms(
             continue
         hidden_all = torch.cat(hidden_parts, dim=0)
         ids_all = torch.cat(id_parts, dim=0)
-        layer_logprobs.append(lens.logprobs_for(hidden_all, ids_all).squeeze(-1))
+        raw_logprobs = lens.logprobs_for(hidden_all, ids_all).squeeze(-1)
+        layer_logprobs.append(raw_logprobs)
+        if translators is not None:
+            if 1 <= layer < loaded.n_layers:
+                translator = translators[layer - 1]
+                translator_device = next(translator.parameters()).device
+                transformed = translator(hidden_all.to(device=translator_device, dtype=torch.float32))
+                tuned_logprobs = lens.logprobs_for(transformed, ids_all).squeeze(-1)
+            else:
+                tuned_logprobs = raw_logprobs
+            tuned_layer_logprobs.append(tuned_logprobs)
     logprobs_by_layer = torch.stack(layer_logprobs, dim=0).detach().cpu().numpy()
+    tuned_by_layer = (
+        torch.stack(tuned_layer_logprobs, dim=0).detach().cpu().numpy()
+        if translators is not None else None
+    )
     rows: list[dict[str, Any]] = []
     for layer in range(layer_count):
-        logprobs = logprobs_by_layer[layer]
-        cursor = 0
-        for item_index, item in enumerate(vi_items):
-            count = token_counts[item_index]
-            width = len(item.path_forms)
-            values = logprobs[cursor : cursor + count * width].reshape(count, width)
-            cursor += count * width
-            for token_position in range(count):
-                for path_index, path_form in enumerate(item.path_forms):
-                    token_id = path_ids[
-                        next(
-                            index
-                            for index, pair in enumerate(flat_path_pairs)
-                            if pair[0] == item_index and pair[1] == path_form
-                        )
-                    ]
-                    rows.append(
-                        _long_row(
+        readouts = [("raw", logprobs_by_layer[layer])]
+        if tuned_by_layer is not None:
+            readouts.append(("tuned", tuned_by_layer[layer]))
+        for lens_name, logprobs in readouts:
+            cursor = 0
+            for item_index, item in enumerate(vi_items):
+                count = token_counts[item_index]
+                width = len(item.path_forms)
+                values = logprobs[cursor : cursor + count * width].reshape(count, width)
+                cursor += count * width
+                for token_position in range(count):
+                    for path_index, path_form in enumerate(item.path_forms):
+                        token_id = path_ids[
+                            next(
+                                index
+                                for index, pair in enumerate(flat_path_pairs)
+                                if pair[0] == item_index and pair[1] == path_form
+                            )
+                        ]
+                        row = _long_row(
                             loaded,
                             item,
                             role="path",
@@ -929,7 +953,9 @@ def _score_path_forms(
                             metric="lens_logprob",
                             value=float(values[token_position, path_index]),
                         )
-                    )
+                        if translators is not None:
+                            row["lens"] = lens_name
+                        rows.append(row)
     return rows
 
 
@@ -1584,6 +1610,9 @@ def _unit_provenance(
                 "dtype_override": dtype_override,
             }
         ],
+        model_label=loaded.model_label,
+        family=loaded.family,
+        cache_dir=loaded.cache_dir,
     )
 
 
