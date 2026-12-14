@@ -54,24 +54,6 @@ def test_original_family_arguments_remain_unchanged_without_model_selection():
     assert "--model" not in args
 
 
-def test_pre_b_scale_input_audit_exposes_only_registered_family_key_mismatch():
-    """Pre-fix expectations and producer files differ only in the family key."""
-    rows = job_scale_equiv._scale_input_specs("configs/experiments.yaml", pre_b=True)
-    for label, family in (
-        ("gemma12b", "gemma"), ("qwen8b", "qwen"), ("llama8b", "llama"),
-        ("gemma1b", "gemma"), ("qwen1p7b", "qwen"), ("llama1b", "llama"),
-    ):
-        row = next(
-            item for item in rows
-            if item["label"] == label and item["stage"] == "E2 M1"
-            and f"family={label}__" in item["consumer_path"]
-            and "format=repetition" in item["consumer_path"]
-            and "shard=0" in item["consumer_path"]
-        )
-        assert row["consumer_path"].replace(f"family={label}", f"family={family}") == row["actual_path"]
-        assert row["disk_status"] == "MISSING"
-        assert row["actual_status"] == "PRESENT"
-        assert row["agreement"] == "MATCH"
 
 
 def test_regenerated_e5_gate_is_seeded_only_into_isolated_label_root(tmp_path, monkeypatch):

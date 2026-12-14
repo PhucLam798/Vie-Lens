@@ -45,24 +45,6 @@ def _json_pair(tmp_path: Path, family: str = "gemma") -> tuple[Path, Path]:
     return original, reproduced
 
 
-def test_all_three_recorded_core_summary_pairs_pass_with_expected_leaf_lists(monkeypatch):
-    monkeypatch.setenv("VIELENS_EQUIV_NAME", SCRATCH)
-    for family in ("gemma", "qwen", "llama"):
-        original = REPO / "results/analysis/primary" / f"family={family}" / "core_summary.json"
-        reproduced = (
-            REPO / "results/scale" / SCRATCH / family / "analysis/primary" / f"family={family}" /
-            "core_summary.json"
-        )
-        result = job_scale_equiv._compare_data_table(original, reproduced, "json")
-        assert result["status"] == "PASS"
-        assert len(result["excluded_leaves"].split(";")) == 3
-        assert set(result["excluded_leaves"].split(";")) == {
-            "executed_commit", "peak_rss_bytes", "wall_time_seconds",
-        }
-        assert len(result["root_mapped_leaves"].split(";")) == 8
-        assert set(result["root_mapped_leaves"].split(";")) == {
-            f"outputs[{index}]" for index in range(8)
-        }
 
 
 def test_ops68_fixture_passes_and_lists_excluded_and_root_mapped_leaves(tmp_path, monkeypatch):

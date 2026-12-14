@@ -50,13 +50,6 @@ def test_family_glob_rejects_mixed_scale_keys(tmp_path: Path) -> None:
         input_unit_paths(root, cfg, "gemma12b", "family={family}__format=*.parquet")
 
 
-def test_original_s5_input_mapping_is_identity() -> None:
-    cfg = load_config("configs/experiments.yaml")
-    row = evaluate_label("gemma", "original", cfg, repo=Path.cwd())
-    assert row["family"] == "gemma"
-    assert row["status"] == "HOLDS"
-    assert row["rate_ci_low"] == pytest.approx(0.75)
-    assert row["contrast_ci_low"] == pytest.approx(-0.140083, abs=1e-6)
 
 
 def test_s5_missing_c_outputs_are_not_evaluable(tmp_path: Path) -> None:

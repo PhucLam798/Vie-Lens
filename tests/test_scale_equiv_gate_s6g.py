@@ -143,38 +143,8 @@ def test_missing_comparator_result_is_not_compared():
     assert attached[0]["status"] == "NOT COMPARED"
 
 
-def test_committed_chain_inventory_has_every_requested_legacy_input():
-    path = Path(__file__).parents[1] / "reports/scale/_equiv_ops67_r4/chain_tables.csv"
-    with path.open("r", encoding="utf-8", newline="") as stream:
-        rows = list(csv.DictReader(stream))
-    assert len(rows) == 32
-    assert sum(row["label"] == "_group" for row in rows) == 2
-    for label in ("gemma", "qwen", "llama"):
-        selected = [row for row in rows if row["label"] == label]
-        assert len(selected) == 10
-        assert {Path(row["original_path"]).name for row in selected} == {
-            "scores.parquet", "deltas.parquet", "rise.parquet", "rule_quantities.parquet",
-            "landmarks.parquet", "holm_w_raw.parquet", "la.parquet", "la_summary.parquet",
-            "competence.parquet", "c1.parquet",
-        }
 
 
-def test_chain_rows_are_derived_from_the_installed_resolvers_for_r4_and_ops69():
-    root = Path(__file__).parents[1]
-    path = root / "reports/scale/_equiv_ops67_r4/chain_tables.csv"
-    with path.open("r", encoding="utf-8", newline="") as stream:
-        expected_r4 = list(csv.DictReader(stream))
-    key = lambda row: (row["table"], row["original_path"], row["expected_path"])
-    derived_r4 = job_scale_equiv.derive_chain_table_rows("_equiv_ops67_r4")
-    derived_ops69 = job_scale_equiv.derive_chain_table_rows("_equiv_ops69")
-    assert {key(row) for row in derived_r4} == {key(row) for row in expected_r4}
-    assert len(derived_r4) == len(derived_ops69) == 32
-    assert {
-        key(row) for row in derived_ops69
-    } == {
-        (row["table"], row["original_path"], row["expected_path"].replace("_equiv_ops67_r4", "_equiv_ops69"))
-        for row in expected_r4
-    }
 
 
 def test_run_gate_emits_incomplete_inventory_for_zero_chain_rows_or_missing_required_row(

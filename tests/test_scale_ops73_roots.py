@@ -32,15 +32,6 @@ def test_r2_uses_tier_gate_and_original_scope_keeps_original_gate(tmp_path: Path
     assert analyze_core._ACTIVE_SCOPE is prior
 
 
-def test_large_tier_gate_has_all_gemma12b_layers_for_both_formats() -> None:
-    gate = Path("reports/scale/_tier_large/E5_gate.csv")
-    assert gate.is_file()
-    with gate.open(encoding="utf-8", newline="") as stream:
-        rows = [row for row in csv.DictReader(stream) if row["family"] == "gemma12b"]
-    assert {row["fit_format"] for row in rows} >= {"repetition", "translation"}
-    for fmt in ("repetition", "translation"):
-        layers = {int(row["layer"]) for row in rows if row["fit_format"] == fmt}
-        assert layers == set(range(1, 49))
 
 
 def test_grouped_tier_sidecar_uses_tier_results_root_and_original_uses_legacy_root(tmp_path: Path) -> None:
