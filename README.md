@@ -87,6 +87,7 @@ Coming soon.
 ## Scale extension (v1.5)
 
 Registered checkpoints: `google/gemma-3-12b-pt`, `Qwen/Qwen3-8B-Base`, `meta-llama/Llama-3.1-8B`, `google/gemma-3-1b-pt`, `Qwen/Qwen3-1.7B-Base`, `meta-llama/Llama-3.2-1B`.
+Note: one provenance test expects the private pre-registration tags and fails in this public repository; this does not affect results.
 Registration: [`docs/prereg/v1.5_scale_extension.md`](docs/prereg/v1.5_scale_extension.md).
 Entry points: `job_scale_*.py` and `scripts/scale_evaluate_s5.py`.
 Reproduction guide: [`reports/REPRODUCE.md`](reports/REPRODUCE.md).
